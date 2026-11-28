@@ -3,6 +3,7 @@
 	import IconButton from "@ku6epxboctuk/ui-kit/components/IconButton.svelte";
 	import TextInput from "@ku6epxboctuk/ui-kit/components/TextInput.svelte";
 	import { tick } from "svelte";
+	import IconSend from "~icons/lucide/send";
 	import type { PanelChat } from "../chat.svelte";
 	import type { Chatter } from "../../lib/types";
 	import { filterChatters, insertMention, mentionAt } from "../mentions";
@@ -117,13 +118,23 @@
 			autocomplete="off"
 			maxlength={500}
 			placeholder="Send a message"
+			readonly={chat.sending}
 			oninput={typing}
 			onclick={caretOnly}
 			onkeyup={caretOnly}
 			{onkeydown}
 		/>
-		<Button variant="primary" size="sm" type="submit" loading={chat.sending}>
-			{chat.sending ? "Sending…" : "Send"}
+		<Button
+			variant="primary"
+			size="sm"
+			type="submit"
+			loading={chat.sending}
+			aria-label="Send message"
+			title="Send message"
+		>
+			{#snippet icon()}
+				<IconSend />
+			{/snippet}
 		</Button>
 	</div>
 </form>
