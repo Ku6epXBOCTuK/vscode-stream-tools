@@ -19,6 +19,7 @@ use crate::player;
 use crate::streamer;
 
 pub type ChangeHook = Arc<dyn Fn(MusicConfig) + Send + Sync>;
+pub type TrackChangeHook = Arc<dyn Fn(String) + Send + Sync>;
 
 pub struct MusicState {
     audio: Arc<streamer::SharedAudio>,
@@ -64,7 +65,11 @@ pub struct Music {
 }
 
 impl Music {
-    pub fn start(config: MusicConfig, on_change: ChangeHook) -> Result<Self, String> {
+    pub fn start(
+        config: MusicConfig,
+        on_change: ChangeHook,
+        on_track_change: TrackChangeHook,
+    ) -> Result<Self, String> {
         let queue = initial_queue(&config);
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>(128);
         let (epoch_tx, epoch_rx) = watch::channel(0u64);
@@ -79,6 +84,7 @@ impl Music {
             shuffle.clone(),
             pcm_tx,
             epoch_tx,
+            on_track_change,
         );
         let audio = streamer::start_encoder(pcm_rx, player_state.clone(), epoch_rx)
             .map_err(|e| format!("failed to start audio broadcast: {e}"))?;
@@ -478,8 +484,12 @@ mod tests {
     fn start(config: MusicConfig) -> (Music, Arc<Mutex<Vec<MusicConfig>>>) {
         let saved = Arc::new(Mutex::new(Vec::new()));
         let sink = saved.clone();
-        let music = Music::start(config, Arc::new(move |config| sink.lock().push(config)))
-            .expect("music must start");
+        let music = Music::start(
+            config,
+            Arc::new(move |config| sink.lock().push(config)),
+            Arc::new(|_| {}),
+        )
+        .expect("music must start");
         (music, saved)
     }
 

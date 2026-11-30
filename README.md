@@ -50,6 +50,16 @@ just ext-package
 
 Подробности — `docs/plan.md` и `docs/migration.md`.
 
+## Music webhook
+
+При смене трека бэкенд может отправить `POST` на внешний webhook. Настройки
+берутся из `.env` рядом с `stream-tools.exe`:
+
+- `MUSIC_WEBHOOK_URL` — полный URL эндпоинта
+- `MUSIC_WEBHOOK_SECRET` — значение заголовка `x-webhook-secret`
+
+Шаблон: `.env.example`. Если переменные не заданы, webhook отключён.
+
 ## Лицензия
 
 MIT. Автор: Ku6epXBOCTuK.

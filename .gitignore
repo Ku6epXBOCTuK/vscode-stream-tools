@@ -12,3 +12,4 @@ stream-tools.log.1
 config.json
 config.json.bak
 config.json.bak.2
+.env

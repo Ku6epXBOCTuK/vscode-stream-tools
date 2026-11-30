@@ -76,6 +76,7 @@ struct Ctx {
     cancel: Arc<Mutex<CancellationToken>>,
     pcm_tx: mpsc::Sender<Vec<f32>>,
     epoch_tx: watch::Sender<u64>,
+    on_track_change: crate::api::TrackChangeHook,
 }
 
 fn build_queue(playlist: &Playlist) -> Result<Vec<PathBuf>, String> {
@@ -139,6 +140,7 @@ fn on_radio(playlists: &SharedPlaylists, state: &Shared) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     playlists: SharedPlaylists,
     start_index: usize,
@@ -147,6 +149,7 @@ pub fn spawn(
     shuffle_flag: SharedShuffle,
     pcm_tx: mpsc::Sender<Vec<f32>>,
     epoch_tx: watch::Sender<u64>,
+    on_track_change: crate::api::TrackChangeHook,
 ) -> (Shared, mpsc::Sender<Command>) {
     let state = Arc::new(RwLock::new(PlayerState {
         status: Status::Playing,
@@ -163,6 +166,7 @@ pub fn spawn(
         cancel: Arc::new(Mutex::new(CancellationToken::new())),
         pcm_tx,
         epoch_tx,
+        on_track_change,
     };
 
     tokio::spawn(supervise(
@@ -242,6 +246,59 @@ async fn supervise(
     log::warn!("player command channel closed, stopping the current source");
 }
 
+fn track_duration(path: &std::path::Path) -> Option<std::time::Duration> {
+    let file = std::fs::File::open(path).ok()?;
+    let mss = symphonia::core::io::MediaSourceStream::new(Box::new(file), Default::default());
+    let probed = symphonia::default::get_probe()
+        .format(
+            &Default::default(),
+            mss,
+            &Default::default(),
+            &Default::default(),
+        )
+        .ok()?;
+    let track = probed.format.default_track()?;
+    let params = &track.codec_params;
+    let n_frames = params.n_frames?;
+    let sample_rate = params.sample_rate?;
+    if sample_rate == 0 {
+        return None;
+    }
+    Some(std::time::Duration::from_secs_f64(
+        n_frames as f64 / sample_rate as f64,
+    ))
+}
+
+fn format_track_message(identity: &str, duration: Option<std::time::Duration>) -> String {
+    let time = chrono::Local::now().format("%H:%M");
+    match duration {
+        Some(duration) => {
+            let total = duration.as_secs();
+            let minutes = total / 60;
+            let seconds = total % 60;
+            format!("🎵 {time} {identity} ({minutes}:{seconds:02})")
+        }
+        None => format!("🎵 {time} {identity}"),
+    }
+}
+
+fn notify_track_change(
+    on_track_change: &crate::api::TrackChangeHook,
+    last_notified: &mut Option<String>,
+    identity: &str,
+    duration: Option<std::time::Duration>,
+) {
+    let identity = identity.trim();
+    if identity.is_empty() {
+        return;
+    }
+    if last_notified.as_deref() == Some(identity) {
+        return;
+    }
+    *last_notified = Some(identity.to_string());
+    (on_track_change)(format_track_message(identity, duration));
+}
+
 async fn play(
     mut intents: mpsc::UnboundedReceiver<Intent>,
     ctx: Ctx,
@@ -260,6 +317,7 @@ async fn play(
         order.len(),
         shuffle
     );
+    let mut last_notified: Option<String> = None;
 
     loop {
         // NOTE: a fresh token per iteration, installed before the intents are
@@ -362,6 +420,7 @@ async fn play(
                 let mut s = ctx.state.write();
                 s.current_track = Some(pl.name.clone());
             }
+            notify_track_change(&ctx.on_track_change, &mut last_notified, &pl.name, None);
             log::info!("now playing: radio '{}' -> {}", pl.name, pl.path);
             match radio::run(&pl.path, &ctx.pcm_tx, &token).await {
                 radio::Outcome::Interrupted => {
@@ -402,13 +461,16 @@ async fn play(
         let queue_pos = order.get(pos % order.len()).copied().unwrap_or(0);
         let path = queue[queue_pos].clone();
         let name = path
-            .file_name()
+            .file_stem()
+            .or_else(|| path.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        let duration = track_duration(&path);
         {
             let mut s = ctx.state.write();
             s.current_track = Some(name.clone());
         }
+        notify_track_change(&ctx.on_track_change, &mut last_notified, &name, duration);
         log::info!(
             "now playing: {name} (track {}/{})",
             pos % order.len() + 1,
@@ -488,5 +550,42 @@ async fn play(
                 order.len()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn notify_track_change_skips_empty_and_duplicates() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let hook: crate::api::TrackChangeHook = Arc::new(move |track| {
+            sink.lock().expect("lock").push(track);
+        });
+        let mut last = None;
+
+        notify_track_change(&hook, &mut last, "", None);
+        notify_track_change(&hook, &mut last, "  ", None);
+        notify_track_change(&hook, &mut last, "Artist - Title", None);
+        notify_track_change(&hook, &mut last, "Artist - Title", None);
+        notify_track_change(&hook, &mut last, " Artist - Title ", None);
+        notify_track_change(
+            &hook,
+            &mut last,
+            "Artist - Title 2",
+            Some(std::time::Duration::from_secs(222)),
+        );
+
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].starts_with("🎵 "));
+        assert!(seen[0].contains("Artist - Title"));
+        assert!(!seen[0].contains("(3:42)"));
+        assert!(seen[1].starts_with("🎵 "));
+        assert!(seen[1].contains("Artist - Title 2"));
+        assert!(seen[1].ends_with("(3:42)"));
     }
 }

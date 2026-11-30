@@ -13,6 +13,7 @@ backend: backend-build frontend-build assets
 
 # Build the backend in release mode
 backend-build:
+    cargo clean -p stream-tools -p music -p chat --release
     cargo build --release -p stream-tools
 
 # Build the frontend into crates/app/assets/app
@@ -57,6 +58,7 @@ install: backend-build frontend-build assets
     try { Invoke-RestMethod -Method Post "http://127.0.0.1:{{port}}/api/shutdown" -TimeoutSec 3 | Out-Null } catch { }; $gone = $false; foreach ($attempt in 1..60) { if (-not (Get-Process -Name stream-tools -ErrorAction SilentlyContinue)) { $gone = $true; break }; Start-Sleep -Milliseconds 100 }; if (-not $gone) { Get-Process -Name stream-tools -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500 }
     New-Item -ItemType Directory -Force "{{install_dir}}/assets" | Out-Null
     Copy-Item -Recurse -Force target/release/assets/* "{{install_dir}}/assets/"
+    if (Test-Path ".env") { Copy-Item -Force .env "{{install_dir}}/.env" }
     $target = "{{install_dir}}/stream-tools.exe"; Get-ChildItem "{{install_dir}}" -Filter "stream-tools.exe.*" | Remove-Item -Force -ErrorAction SilentlyContinue; if (Test-Path $target) { $stale = "$target." + [DateTime]::Now.ToString("yyyyMMddHHmmss"); $aside = $false; foreach ($attempt in 1..20) { try { Move-Item -Force $target $stale -ErrorAction Stop; $aside = $true; break } catch { Start-Sleep -Milliseconds 300 } }; if (-not $aside) { throw "cannot move $target aside: close the running process and retry" } }; $ok = $false; foreach ($attempt in 1..20) { try { Copy-Item -Force target/release/stream-tools.exe $target -ErrorAction Stop; $ok = $true; break } catch { Start-Sleep -Milliseconds 300 } }; if (-not $ok) { throw "cannot write ${target}: close the running process and retry" }
 
 # Ask the running backend to exit

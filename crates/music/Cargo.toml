@@ -9,6 +9,7 @@ publish = false
 async-stream.workspace = true
 axum.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 fastrand.workspace = true
 flacenc.workspace = true
 futures-util.workspace = true

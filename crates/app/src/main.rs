@@ -57,6 +57,17 @@ async fn main() {
         log::debug!("executable: {}", exe.display());
     }
 
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(std::path::PathBuf::from))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let dotenv_path = exe_dir.join(".env");
+    match dotenvy::from_path(&dotenv_path) {
+        Ok(_) => log::info!("loaded environment from {}", dotenv_path.display()),
+        Err(dotenvy::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => log::warn!("failed to load {}: {err}", dotenv_path.display()),
+    }
+
     let args: Vec<String> = std::env::args().collect();
     let loaded = match config::load() {
         Ok(loaded) => loaded,
@@ -128,7 +139,51 @@ async fn main() {
     let music_config = shared.lock().music.clone();
     let chat_config = shared.lock().chat.clone();
 
-    let music = match Music::start(music_config, music_hook) {
+    let track_hook: music::TrackChangeHook = match (
+        std::env::var("MUSIC_WEBHOOK_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+        std::env::var("MUSIC_WEBHOOK_SECRET")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+    ) {
+        (Some(url), Some(secret)) => {
+            log::info!("music webhook enabled");
+            let client = reqwest::Client::new();
+            Arc::new(move |track: String| {
+                let client = client.clone();
+                let url = url.clone();
+                let secret = secret.clone();
+                tokio::spawn(async move {
+                    let result = client
+                        .post(&url)
+                        .header("x-webhook-secret", &secret)
+                        .json(&serde_json::json!({ "track": track }))
+                        .send()
+                        .await;
+                    match result {
+                        Ok(response) if response.status().is_success() => {
+                            log::debug!("music webhook delivered");
+                        }
+                        Ok(response) => {
+                            log::warn!("music webhook returned {}", response.status());
+                        }
+                        Err(err) => {
+                            log::warn!("music webhook failed: {err}");
+                        }
+                    }
+                });
+            })
+        }
+        _ => {
+            log::debug!(
+                "music webhook disabled: MUSIC_WEBHOOK_URL or MUSIC_WEBHOOK_SECRET is missing"
+            );
+            Arc::new(|_| {})
+        }
+    };
+
+    let music = match Music::start(music_config, music_hook, track_hook) {
         Ok(music) => music,
         Err(e) => {
             log::error!("cannot start the music player: {e}");

@@ -11,11 +11,13 @@ license = "MIT"
 async-stream = "0.3"
 axum = "0.8"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fastrand = "2"
 flacenc = "0.5"
 futures-util = "0.3"
 log = "0.4"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+dotenvy = "0.15"
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "wav"] }
 rubato = "0.16"
 serde = { version = "1", features = ["derive"] }
