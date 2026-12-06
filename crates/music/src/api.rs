@@ -48,6 +48,12 @@ impl MusicState {
         (self.on_change)(self.snapshot());
     }
 
+    fn wake(&self) {
+        if let Err(e) = self.cmd_tx.try_send(player::Command::Wake) {
+            log::error!("failed to wake the player: {e}");
+        }
+    }
+
     pub fn current_track(&self) -> Option<String> {
         let state = self.player.read();
         if state.status == player::Status::Stopped {
@@ -192,6 +198,9 @@ async fn control_handler(
                 _ => player::Status::Stopped,
             };
             state.player.write().status = status;
+            if status == player::Status::Playing {
+                state.wake();
+            }
             log::info!("control: {}", status.as_str());
             StatusCode::OK
         }
@@ -330,6 +339,7 @@ async fn add_playlist_handler(
         );
     }
     state.persist();
+    state.wake();
     StatusCode::OK
 }
 
@@ -405,6 +415,7 @@ async fn update_playlist_handler(
         updated.path
     );
     state.persist();
+    state.wake();
     StatusCode::OK
 }
 

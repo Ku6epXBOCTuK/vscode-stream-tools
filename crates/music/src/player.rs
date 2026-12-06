@@ -1,14 +1,22 @@
+use std::collections::HashMap;
+use std::io::{Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::nonpoison::{Mutex, RwLock};
+use std::time::Duration;
 
+use symphonia::core::io::MediaSourceStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{KIND_NETWORK_RADIO, Playlist};
 use crate::pipeline::{self, Clock};
 use crate::playlist::Cache;
+use crate::queue::{Queue, Rotation};
 use crate::{pump, radio};
+
+const MAX_TRACK_ATTEMPTS: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -34,6 +42,7 @@ pub enum Command {
     NextTrack,
     ToggleShuffle,
     SwitchTo(usize),
+    Wake,
 }
 
 impl Command {
@@ -44,6 +53,7 @@ impl Command {
             Command::NextTrack => "next track".to_string(),
             Command::ToggleShuffle => "shuffle".to_string(),
             Command::SwitchTo(index) => format!("playlist {index}"),
+            Command::Wake => "playback wake".to_string(),
         }
     }
 }
@@ -56,6 +66,7 @@ enum Intent {
     PrevPlaylist,
     SkipTrack,
     SwitchTo(usize),
+    Wake,
 }
 
 pub struct PlayerState {
@@ -81,27 +92,72 @@ struct Ctx {
     on_track_change: crate::api::TrackChangeHook,
 }
 
-fn resolve(
-    intent: Intent,
+#[derive(Default)]
+struct Attempts {
+    failed: HashMap<PathBuf, u8>,
+}
+
+impl Attempts {
+    fn record(&mut self, track: &Path) -> bool {
+        let count = self.failed.entry(track.to_path_buf()).or_default();
+        *count += 1;
+        *count >= MAX_TRACK_ATTEMPTS
+    }
+
+    fn forget(&mut self, track: &Path) {
+        self.failed.remove(track);
+    }
+}
+
+struct Session {
+    playlist: Playlist,
+    queue: Queue,
+}
+
+impl Session {
+    fn matches(&self, playlist: &Playlist) -> bool {
+        self.playlist.kind == playlist.kind && self.playlist.path == playlist.path
+    }
+}
+
+struct Opened {
+    file: std::fs::File,
+    duration: Option<Duration>,
+}
+
+// NOTE: intents are drained before the playlist snapshot, so a wake is never
+// consumed against stale playlists and then parked with the new one untried
+fn drain(intents: &mut mpsc::UnboundedReceiver<Intent>) -> (Vec<Intent>, bool) {
+    let mut batch = Vec::new();
+    loop {
+        match intents.try_recv() {
+            Ok(intent) => batch.push(intent),
+            Err(mpsc::error::TryRecvError::Empty) => return (batch, false),
+            Err(mpsc::error::TryRecvError::Disconnected) => return (batch, true),
+        }
+    }
+}
+
+fn apply(
+    intents: &[Intent],
     count: usize,
     pl_idx: usize,
+    rotation: &mut Rotation,
     switch: &mut Option<usize>,
-    skip: &mut bool,
 ) {
     if count == 0 {
-        log::error!("ignoring a command: no playlists configured");
         return;
     }
-    match intent {
-        Intent::NextPlaylist => *switch = Some((switch.unwrap_or(pl_idx) + 1) % count),
-        Intent::PrevPlaylist => *switch = Some((switch.unwrap_or(pl_idx) + count - 1) % count),
-        Intent::SkipTrack => *skip = true,
-        Intent::SwitchTo(index) => {
-            if index < count {
-                *switch = Some(index);
-            } else {
+    for &intent in intents {
+        match intent {
+            Intent::NextPlaylist => *switch = Some((switch.unwrap_or(pl_idx) + 1) % count),
+            Intent::PrevPlaylist => *switch = Some((switch.unwrap_or(pl_idx) + count - 1) % count),
+            Intent::SwitchTo(index) if index < count => *switch = Some(index),
+            Intent::SwitchTo(index) => {
                 log::error!("ignoring a switch to playlist index {index}: only {count} configured");
             }
+            Intent::Wake => rotation.wake(),
+            Intent::SkipTrack => {}
         }
     }
 }
@@ -110,13 +166,102 @@ fn cancel_current(slot: &Mutex<CancellationToken>) {
     slot.lock().cancel();
 }
 
-fn on_radio(playlists: &SharedPlaylists, state: &Shared) -> bool {
-    let index = state.read().playlist_index;
-    playlists
-        .read()
-        .get(index)
-        .map(|p| p.kind == KIND_NETWORK_RADIO)
-        .unwrap_or(false)
+fn publish_index(ctx: &Ctx, index: usize) {
+    ctx.state.write().playlist_index = index;
+}
+
+fn miss(ctx: &Ctx, rotation: &mut Rotation, count: usize) {
+    let from = rotation.index();
+    if let Some(next) = rotation.miss(count) {
+        log::info!("playlist index {from} has no playable source, moving to {next}");
+        publish_index(ctx, next);
+    }
+}
+
+fn open_track(path: &Path) -> Result<Opened, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot open the file: {e}"))?;
+    let duration = {
+        // NOTE: the clone shares the file cursor with the decoder handle
+        let probe_file = file
+            .try_clone()
+            .map_err(|e| format!("cannot clone the file handle: {e}"))?;
+        let mss = MediaSourceStream::new(Box::new(probe_file), Default::default());
+        let probed = symphonia::default::get_probe()
+            .format(
+                &Default::default(),
+                mss,
+                &Default::default(),
+                &Default::default(),
+            )
+            .map_err(|e| format!("cannot probe the format: {e}"))?;
+        let track = probed
+            .format
+            .default_track()
+            .ok_or("no default audio track")?;
+        let params = &track.codec_params;
+        match (params.n_frames, params.sample_rate) {
+            (Some(0), _) => return Err("the track has zero length".to_string()),
+            (Some(frames), Some(rate)) if rate > 0 => {
+                Some(Duration::from_secs_f64(frames as f64 / rate as f64))
+            }
+            _ => None,
+        }
+    };
+    // NOTE: probing advances the file cursor, the decoder starts from byte zero
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("cannot rewind the file: {e}"))?;
+    Ok(Opened { file, duration })
+}
+
+fn format_track_message(identity: &str, duration: Option<Duration>) -> String {
+    let time = chrono::Local::now().format("%H:%M");
+    match duration {
+        Some(duration) => {
+            let total = duration.as_secs();
+            let minutes = total / 60;
+            let seconds = total % 60;
+            format!("🎵 {time} {identity} ({minutes}:{seconds:02})")
+        }
+        None => format!("🎵 {time} {identity}"),
+    }
+}
+
+fn notify_track_change(
+    on_track_change: &crate::api::TrackChangeHook,
+    last_notified: &mut Option<String>,
+    identity: &str,
+    duration: Option<Duration>,
+) {
+    let identity = identity.trim();
+    if identity.is_empty() {
+        return;
+    }
+    if last_notified.as_deref() == Some(identity) {
+        return;
+    }
+    *last_notified = Some(identity.to_string());
+    (on_track_change)(format_track_message(identity, duration));
+}
+
+async fn unplayable(
+    ctx: &Ctx,
+    session: &mut Session,
+    attempts: &mut Attempts,
+    track: &Path,
+    name: &str,
+) {
+    if !attempts.record(track) {
+        return;
+    }
+    log::warn!(
+        "track '{name}' failed {MAX_TRACK_ATTEMPTS} times, removing it from '{}'",
+        session.playlist.name
+    );
+    attempts.forget(track);
+    session.queue.remove(track);
+    if let Err(e) = ctx.cache.forget(&session.playlist, track).await {
+        log::warn!("cannot remove '{name}' from the playlist cache: {e}");
+    }
 }
 
 pub struct PlayerSetup {
@@ -202,8 +347,20 @@ async fn supervise(
                     if now { "on" } else { "off" }
                 );
             }
+            Command::Wake => {
+                log::debug!(
+                    "command {}: resuming playback if it was parked",
+                    cmd.label()
+                );
+                let _ = intents.send(Intent::Wake);
+            }
             Command::NextTrack => {
-                if on_radio(&playlists, &state) {
+                let index = state.read().playlist_index;
+                let is_radio = playlists
+                    .read()
+                    .get(index)
+                    .is_some_and(|p| p.kind == KIND_NETWORK_RADIO);
+                if is_radio {
                     log::debug!(
                         "command {}: next track has no effect on a live stream",
                         cmd.label()
@@ -241,87 +398,11 @@ async fn supervise(
     log::warn!("player command channel closed, stopping the current source");
 }
 
-fn track_duration(path: &std::path::Path) -> Option<std::time::Duration> {
-    let file = std::fs::File::open(path).ok()?;
-    let mss = symphonia::core::io::MediaSourceStream::new(Box::new(file), Default::default());
-    let probed = symphonia::default::get_probe()
-        .format(
-            &Default::default(),
-            mss,
-            &Default::default(),
-            &Default::default(),
-        )
-        .ok()?;
-    let track = probed.format.default_track()?;
-    let params = &track.codec_params;
-    let n_frames = params.n_frames?;
-    let sample_rate = params.sample_rate?;
-    if sample_rate == 0 {
-        return None;
-    }
-    Some(std::time::Duration::from_secs_f64(
-        n_frames as f64 / sample_rate as f64,
-    ))
-}
-
-fn format_track_message(identity: &str, duration: Option<std::time::Duration>) -> String {
-    let time = chrono::Local::now().format("%H:%M");
-    match duration {
-        Some(duration) => {
-            let total = duration.as_secs();
-            let minutes = total / 60;
-            let seconds = total % 60;
-            format!("🎵 {time} {identity} ({minutes}:{seconds:02})")
-        }
-        None => format!("🎵 {time} {identity}"),
-    }
-}
-
-fn notify_track_change(
-    on_track_change: &crate::api::TrackChangeHook,
-    last_notified: &mut Option<String>,
-    identity: &str,
-    duration: Option<std::time::Duration>,
-) {
-    let identity = identity.trim();
-    if identity.is_empty() {
-        return;
-    }
-    if last_notified.as_deref() == Some(identity) {
-        return;
-    }
-    *last_notified = Some(identity.to_string());
-    (on_track_change)(format_track_message(identity, duration));
-}
-
 async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_index: usize) {
-    let mut pl_idx = start_index;
-    let start_playlist = {
-        let playlists = ctx.playlists.read();
-        playlists.get(start_index).cloned()
-    };
-    let mut queue = match start_playlist {
-        Some(playlist) => match ctx.cache.queue(&playlist).await {
-            Ok(tracks) => tracks,
-            Err(e) => {
-                log::error!("cannot load playlist '{}': {e}", playlist.name);
-                Vec::new()
-            }
-        },
-        None => Vec::new(),
-    };
-    let mut order: Vec<usize> = (0..queue.len()).collect();
-    let mut pos = 0usize;
-    let mut switch: Option<usize> = None;
-    let mut shuffle = ctx.shuffle.load(Ordering::Relaxed);
-    if shuffle {
-        fastrand::shuffle(&mut order);
-    }
-    log::info!(
-        "player queue ready: {} tracks, shuffle {}",
-        order.len(),
-        shuffle
-    );
+    let mut rotation = Rotation::new(start_index);
+    let mut session: Option<Session> = None;
+    let mut attempts = Attempts::default();
+    let mut last_played: Option<PathBuf> = None;
     let mut last_notified: Option<String> = None;
 
     loop {
@@ -330,197 +411,181 @@ async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_inde
         let token = CancellationToken::new();
         *ctx.cancel.lock() = token.clone();
 
-        // NOTE: snapshot: additions via POST /api/playlists apply on the next iteration
-        let playlists = ctx.playlists.read().clone();
-        let count = playlists.len();
-        // NOTE: the API keeps the index right when a playlist is removed
-        if count > 0 {
-            pl_idx = ctx.state.read().playlist_index.min(count - 1);
-        }
-
-        let mut skip = false;
-        let mut quit = false;
-        loop {
-            match intents.try_recv() {
-                Ok(intent) => resolve(intent, count, pl_idx, &mut switch, &mut skip),
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    quit = true;
-                    break;
-                }
-            }
-        }
+        let (batch, quit) = drain(&mut intents);
         if quit {
             log::warn!("player command channel closed, player task exiting");
             return;
         }
-        if skip {
-            pos += 1;
-            log::debug!(
-                "queue position advanced to {} of {} on a skip request",
-                pos % order.len().max(1) + 1,
-                order.len()
-            );
+
+        let playlists = ctx.playlists.read().clone();
+        let count = playlists.len();
+        rotation.set_index(ctx.state.read().playlist_index);
+        rotation.clamp(count);
+
+        let mut switch = None;
+        apply(&batch, count, rotation.index(), &mut rotation, &mut switch);
+        if let Some(index) = switch {
+            log::info!("switching to playlist index {index}");
+            rotation.restart(index);
+            publish_index(&ctx, index);
+            session = None;
         }
 
-        if let Some(new_idx) = switch.take() {
-            log::info!("switching to playlist index {new_idx}");
-            match playlists.get(new_idx).cloned() {
-                Some(playlist) => match ctx.cache.queue(&playlist).await {
-                    Ok(tracks) => {
-                        queue = tracks;
-                        pl_idx = new_idx;
-                        pos = 0;
-                        order = (0..queue.len()).collect();
-                        if shuffle {
-                            fastrand::shuffle(&mut order);
-                        }
-                        {
-                            let mut s = ctx.state.write();
-                            s.playlist_index = pl_idx;
-                        }
-                        log::info!(
-                            "switched playlist: '{}' (index {}, {} tracks)",
-                            playlist.name,
-                            pl_idx,
-                            queue.len()
-                        );
-                    }
-                    Err(e) => {
-                        let current = playlists
-                            .get(pl_idx)
-                            .map(|p| p.name.as_str())
-                            .unwrap_or("unknown");
-                        log::error!(
-                            "cannot switch to playlist index {new_idx} ('{}'): {e}; keeping playlist '{current}'",
-                            playlist.name
-                        );
-                    }
-                },
-                None => log::error!(
-                    "playlist index {new_idx} no longer exists ({} configured), staying on index {pl_idx}",
-                    playlists.len()
-                ),
-            }
-        }
-
-        let flag = ctx.shuffle.load(Ordering::Relaxed);
-        if flag != shuffle {
-            shuffle = flag;
-            let current = order.get(pos % order.len().max(1)).copied().unwrap_or(0);
-            order = (0..queue.len()).collect();
-            if shuffle {
-                fastrand::shuffle(&mut order);
-            }
-            pos = order.iter().position(|&i| i == current).unwrap_or(0);
-            log::info!(
-                "shuffle {} from outside the player, keeping the current track and applying the new order",
-                if shuffle { "enabled" } else { "disabled" }
-            );
-        }
-
-        if let Some(pl) = playlists.get(pl_idx)
-            && pl.kind == KIND_NETWORK_RADIO
-        {
+        if rotation.exhausted(count) {
             {
                 let mut s = ctx.state.write();
-                s.current_track = Some(pl.name.clone());
+                if s.status != Status::Stopped {
+                    log::warn!("no playable playlist left, playback stopped");
+                }
+                s.status = Status::Stopped;
+                s.current_track = None;
             }
-            notify_track_change(&ctx.on_track_change, &mut last_notified, &pl.name, None);
-            log::info!("now playing: radio '{}' -> {}", pl.name, pl.path);
-            match radio::run(&pl.path, &ctx.pcm_tx, &ctx.clock, &token).await {
+            last_notified = None;
+            let Some(intent) = intents.recv().await else {
+                log::warn!("player command channel closed, player task exiting");
+                return;
+            };
+            let mut switch = None;
+            apply(
+                std::slice::from_ref(&intent),
+                count,
+                rotation.index(),
+                &mut rotation,
+                &mut switch,
+            );
+            if let Some(index) = switch {
+                rotation.restart(index);
+                publish_index(&ctx, index);
+                session = None;
+            }
+            rotation.wake();
+            ctx.state.write().status = Status::Playing;
+            log::info!("playback resumed on a command or a playlist update");
+            continue;
+        }
+
+        let playlist = &playlists[rotation.index()];
+        let shuffle = ctx.shuffle.load(Ordering::Relaxed);
+
+        if playlist.kind == KIND_NETWORK_RADIO {
+            session = None;
+            rotation.played();
+            {
+                let mut s = ctx.state.write();
+                s.current_track = Some(playlist.name.clone());
+            }
+            notify_track_change(
+                &ctx.on_track_change,
+                &mut last_notified,
+                &playlist.name,
+                None,
+            );
+            log::info!(
+                "now playing: radio '{}' -> {}",
+                playlist.name,
+                playlist.path
+            );
+            match radio::run(&playlist.path, &ctx.pcm_tx, &ctx.clock, &token).await {
                 radio::Outcome::Interrupted => {
-                    log::info!("radio stopped on request (playlist index {pl_idx})");
-                    continue;
+                    log::info!(
+                        "radio stopped on request (playlist index {})",
+                        rotation.index()
+                    );
                 }
                 radio::Outcome::GaveUp => {
-                    if count > 1 {
-                        let next = (pl_idx + 1) % count;
-                        log::warn!(
-                            "radio gave up on '{}', moving to playlist index {next}",
-                            pl.name
-                        );
-                        switch = Some(next);
-                    } else {
-                        log::warn!("radio gave up on '{}', the only playlist left", pl.name);
-                    }
-                    continue;
+                    log::warn!("radio gave up on '{}'", playlist.name);
+                    miss(&ctx, &mut rotation, count);
                 }
                 radio::Outcome::Closed => {
                     log::warn!("radio pipeline closed, player task exiting");
                     return;
                 }
             }
-        }
-
-        if queue.is_empty() {
-            log::debug!(
-                "queue empty on playlist index {pl_idx}, waiting for playlists to be added"
-            );
-            tokio::select! {
-                _ = token.cancelled() => {}
-                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
-            }
             continue;
         }
 
-        let queue_pos = order.get(pos % order.len()).copied().unwrap_or(0);
-        let path = queue[queue_pos].clone();
+        if session.as_ref().is_none_or(|s| !s.matches(playlist)) {
+            let tracks = match ctx.cache.queue(playlist).await {
+                Ok(tracks) => tracks,
+                Err(e) => {
+                    log::error!("cannot load playlist '{}': {e}", playlist.name);
+                    miss(&ctx, &mut rotation, count);
+                    continue;
+                }
+            };
+            if tracks.is_empty() {
+                log::warn!("playlist '{}' has no tracks", playlist.name);
+                miss(&ctx, &mut rotation, count);
+                continue;
+            }
+            rotation.played();
+            session = Some(Session {
+                playlist: playlist.clone(),
+                queue: Queue::new(tracks, shuffle, last_played.clone()),
+            });
+        }
+
+        let current = session.as_mut().expect("a playlist session is loaded");
+        current.queue.set_shuffle(shuffle);
+        let Some(path) = current.queue.next() else {
+            miss(&ctx, &mut rotation, count);
+            continue;
+        };
+        last_played = Some(path.clone());
         let name = path
             .file_stem()
             .or_else(|| path.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+
         let probe_path = path.clone();
-        let duration = match tokio::task::spawn_blocking(move || track_duration(&probe_path)).await
-        {
-            Ok(duration) => duration,
+        let opened = match tokio::task::spawn_blocking(move || open_track(&probe_path)).await {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(e)) => {
+                log::error!(
+                    "track '{name}' is not playable: {e} | file: {}",
+                    path.display()
+                );
+                unplayable(&ctx, current, &mut attempts, &path, &name).await;
+                continue;
+            }
             Err(e) => {
-                log::warn!("track duration lookup failed for '{name}': {e}");
-                None
+                log::error!("track inspection task failed for '{name}': {e}");
+                continue;
             }
         };
+
         {
             let mut s = ctx.state.write();
             s.current_track = Some(name.clone());
         }
-        notify_track_change(&ctx.on_track_change, &mut last_notified, &name, duration);
+        notify_track_change(
+            &ctx.on_track_change,
+            &mut last_notified,
+            &name,
+            opened.duration,
+        );
         log::info!(
-            "now playing: {name} (track {}/{})",
-            pos % order.len() + 1,
-            order.len()
+            "now playing: {name} (playlist '{}', {} tracks)",
+            playlist.name,
+            current.queue.len()
         );
         log::debug!("  file: {}", path.display());
-
-        let file = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) => {
-                log::error!(
-                    "failed to open '{}': {e}, skipping to next track",
-                    path.display()
-                );
-                pos += 1;
-                continue;
-            }
-        };
-        log::debug!(
-            "  opened {} ({} bytes)",
-            path.display(),
-            file.metadata().map(|m| m.len()).unwrap_or(0)
-        );
 
         let pump_tx = ctx.pcm_tx.clone();
         let pump_clock = ctx.clock.clone();
         let pump_cancel = token.clone();
         let mut handle = tokio::task::spawn_blocking(move || {
-            pump::pump(Box::new(file), &pump_tx, &pump_clock, &pump_cancel, 0)
+            pump::pump(
+                Box::new(opened.file),
+                &pump_tx,
+                &pump_clock,
+                &pump_cancel,
+                0,
+            )
         });
 
-        let playlist_name = playlists
-            .get(pl_idx)
-            .map(|p| p.name.as_str())
-            .unwrap_or("unknown");
-        let mut advance = false;
+        let playlist_name = playlist.name.clone();
         tokio::select! {
             _ = token.cancelled() => {
                 let _ = handle.await;
@@ -530,40 +595,30 @@ async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_inde
                 match result {
                     Ok(pump::Outcome::Exhausted) => {
                         log::info!("track finished: {name} (playlist '{playlist_name}')");
-                        advance = true;
                     }
                     Ok(pump::Outcome::Interrupted) => {
                         log::info!("track interrupted: {name} (playlist '{playlist_name}')");
                     }
                     Ok(pump::Outcome::Failed(e)) => {
                         log::error!(
-                            "playback of '{name}' failed: {e} | file: {} | playlist '{playlist_name}' (index {pl_idx})",
+                            "playback of '{name}' failed: {e} | file: {} | playlist '{playlist_name}'",
                             path.display()
                         );
-                        advance = true;
+                        unplayable(&ctx, current, &mut attempts, &path, &name).await;
+                    }
+                    Ok(pump::Outcome::Closed) => {
+                        log::warn!("pcm pipeline closed, player task exiting");
+                        return;
                     }
                     Err(e) => {
                         log::error!(
                             "pump task panicked for '{name}' (file: {}): {e}",
                             path.display()
                         );
-                        advance = true;
+                        unplayable(&ctx, current, &mut attempts, &path, &name).await;
                     }
                 }
             }
-        }
-
-        if advance && switch.is_none() {
-            pos += 1;
-            if shuffle && order.len() > 1 && pos.is_multiple_of(order.len()) {
-                fastrand::shuffle(&mut order);
-                log::debug!("shuffle: new random round of {} tracks", order.len());
-            }
-            log::debug!(
-                "queue position advanced to {} of {}",
-                pos % order.len().max(1) + 1,
-                order.len()
-            );
         }
     }
 }
@@ -602,5 +657,181 @@ mod tests {
         assert!(seen[1].starts_with("🎵 "));
         assert!(seen[1].contains("Artist - Title 2"));
         assert!(seen[1].ends_with("(3:42)"));
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("stream-tools-player-{}", fastrand::u64(..)));
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self(path)
+        }
+
+        fn folder(&self, name: &str) -> PathBuf {
+            let folder = self.0.join(name);
+            std::fs::create_dir_all(&folder).expect("folder");
+            folder
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn local(name: &str, path: &Path) -> Playlist {
+        Playlist {
+            name: name.to_string(),
+            kind: crate::config::KIND_LOCAL_FOLDER.to_string(),
+            path: path.display().to_string(),
+        }
+    }
+
+    fn broken_file(folder: &Path, name: &str) {
+        std::fs::write(folder.join(name), b"").expect("broken audio file");
+    }
+
+    fn silent_wav(folder: &Path) {
+        let frames = 4096u32;
+        let data_len = frames * 2;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&48000u32.to_le_bytes());
+        bytes.extend_from_slice(&(48000u32 * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.resize(44 + data_len as usize, 0);
+        std::fs::write(folder.join("tone.wav"), bytes).expect("wav file");
+    }
+
+    fn start(
+        playlists: Vec<Playlist>,
+        cache: Cache,
+    ) -> (
+        Shared,
+        mpsc::Sender<Command>,
+        mpsc::Receiver<pipeline::Block>,
+        SharedPlaylists,
+    ) {
+        let (pcm_tx, pcm_rx) = pipeline::channel();
+        let shared = Arc::new(RwLock::new(playlists));
+        let state = spawn(PlayerSetup {
+            playlists: shared.clone(),
+            start_index: 0,
+            volume: 1.0,
+            shuffle: Arc::new(AtomicBool::new(false)),
+            pcm_tx,
+            clock: Clock::default(),
+            cache,
+            on_track_change: Arc::new(|_| {}),
+        });
+        (state.0, state.1, pcm_rx, shared)
+    }
+
+    async fn wait_until(state: &Shared, want: impl Fn(&PlayerState) -> bool) {
+        let started = tokio::time::Instant::now();
+        loop {
+            if want(&state.read()) {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the player did not reach the expected state"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_playlist_moves_to_the_next_one() {
+        let dir = TempDir::new();
+        let empty = dir.folder("empty");
+        let music = dir.folder("music");
+        silent_wav(&music);
+        let (state, cmd, mut pcm_rx, _playlists) = start(
+            vec![local("empty", &empty), local("music", &music)],
+            Cache::memory(),
+        );
+
+        wait_until(&state, |s| {
+            s.playlist_index == 1 && s.current_track.as_deref() == Some("tone")
+        })
+        .await;
+        let block = tokio::time::timeout(Duration::from_secs(2), pcm_rx.recv())
+            .await
+            .expect("a decoded block")
+            .expect("pcm sender is alive");
+        assert_eq!(block.samples.len(), pipeline::BLOCK_SIZE * 2);
+
+        drop(cmd);
+    }
+
+    #[tokio::test]
+    async fn three_failures_remove_the_track_and_stop_the_player() {
+        let dir = TempDir::new();
+        let music = dir.folder("music");
+        broken_file(&music, "broken.mp3");
+        let cache_path = dir.0.join("playlist-cache.json");
+        let (state, cmd, _pcm_rx, _playlists) = start(
+            vec![local("music", &music)],
+            Cache::open(cache_path.clone()),
+        );
+
+        wait_until(&state, |s| s.status == Status::Stopped).await;
+
+        let track = music.join("broken.mp3").display().to_string();
+        let text = std::fs::read_to_string(cache_path).expect("cache file");
+        assert!(!text.contains(&track));
+        assert_eq!(state.read().current_track, None);
+
+        drop(cmd);
+    }
+
+    #[tokio::test]
+    async fn pause_survives_track_changes() {
+        let dir = TempDir::new();
+        let music = dir.folder("music");
+        silent_wav(&music);
+        std::fs::copy(music.join("tone.wav"), music.join("zsecond.wav")).expect("second track");
+        let (state, cmd, _pcm_rx, _playlists) =
+            start(vec![local("music", &music)], Cache::memory());
+        wait_until(&state, |s| s.current_track.as_deref() == Some("tone")).await;
+
+        state.write().status = Status::Paused;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert_eq!(state.read().status, Status::Paused);
+        drop(cmd);
+    }
+
+    #[tokio::test]
+    async fn a_playlist_added_while_stopped_restarts_playback() {
+        let dir = TempDir::new();
+        let broken = dir.folder("broken");
+        broken_file(&broken, "broken.mp3");
+        let music = dir.folder("music");
+        silent_wav(&music);
+        let (state, cmd, _pcm_rx, playlists) =
+            start(vec![local("broken", &broken)], Cache::memory());
+        wait_until(&state, |s| s.status == Status::Stopped).await;
+
+        playlists.write().push(local("music", &music));
+        cmd.send(Command::Wake).await.expect("wake");
+
+        wait_until(&state, |s| {
+            s.status == Status::Playing && s.current_track.as_deref() == Some("tone")
+        })
+        .await;
+        drop(cmd);
     }
 }

@@ -66,6 +66,13 @@ impl Cache {
         self.run(move |cache| cache.rebuild(&playlist)).await?
     }
 
+    pub async fn forget(&self, playlist: &Playlist, track: &Path) -> Result<(), String> {
+        let playlist = playlist.clone();
+        let track = track.to_path_buf();
+        self.run(move |cache| cache.drop_track(&playlist, &track))
+            .await?
+    }
+
     pub async fn prune(&self, playlists: &[Playlist]) {
         let playlists = playlists.to_vec();
         let result = self.run(move |cache| cache.retain(&playlists)).await;
@@ -106,6 +113,24 @@ impl Cache {
             KIND_NETWORK_RADIO => Ok(Vec::new()),
             other => Err(format!("unknown playlist type: {other}")),
         }
+    }
+
+    fn drop_track(&self, playlist: &Playlist, track: &Path) -> Result<(), String> {
+        let folder = folder_key(&playlist.path);
+        let changed = {
+            let mut entries = self.inner.entries.write();
+            let Some(tracks) = entries.get_mut(&folder) else {
+                return Ok(());
+            };
+            let before = tracks.len();
+            tracks.retain(|path| path != track);
+            tracks.len() != before
+        };
+        // NOTE: an empty entry stays so a repeat visit does not rescan the folder
+        if changed {
+            self.persist();
+        }
+        Ok(())
     }
 
     fn rebuild(&self, playlist: &Playlist) -> Result<Vec<PathBuf>, String> {
@@ -375,6 +400,41 @@ mod tests {
             .tracks(&playlist)
             .expect("cached tracks");
         assert_eq!(cached.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn forget_removes_a_track_from_memory_and_the_cache_file() {
+        let dir = TempDir::new();
+        let folder = dir.folder("music", &["a.mp3", "b.flac"]);
+        let cache_path = dir.path().join("playlist-cache.json");
+        let cache = Cache::open(cache_path.clone());
+        let playlist = local(&folder);
+        let tracks = cache.queue(&playlist).await.expect("first queue");
+        let removed = tracks[0].clone();
+
+        cache.forget(&playlist, &removed).await.expect("forget");
+
+        let remaining = cache.queue(&playlist).await.expect("cached tracks");
+        assert!(!remaining.contains(&removed));
+        let name = removed.file_name().expect("file name").to_string_lossy();
+        let text = std::fs::read_to_string(&cache_path).expect("cache file");
+        assert!(!text.contains(name.as_ref()));
+    }
+
+    #[tokio::test]
+    async fn forgetting_an_unknown_playlist_is_a_noop() {
+        let dir = TempDir::new();
+        let folder = dir.folder("music", &["a.mp3"]);
+        let cache = Cache::open(dir.path().join("playlist-cache.json"));
+        let playlist = local(&folder);
+        cache.queue(&playlist).await.expect("first queue");
+
+        cache
+            .forget(&playlist, &folder.join("missing.mp3"))
+            .await
+            .expect("forget");
+
+        assert_eq!(cache.queue(&playlist).await.expect("tracks").len(), 1);
     }
 
     #[test]

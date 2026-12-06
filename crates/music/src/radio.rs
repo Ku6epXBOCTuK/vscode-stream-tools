@@ -208,6 +208,7 @@ pub async fn run(
             Ok(pump::Outcome::Failed(e)) => {
                 log::error!("radio: session failed: {e}, reconnecting")
             }
+            Ok(pump::Outcome::Closed) => return Outcome::Closed,
             Err(e) => log::error!("radio: decode task panicked: {e}"),
         }
 

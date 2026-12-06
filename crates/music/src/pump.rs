@@ -23,6 +23,8 @@ pub enum Outcome {
     // (playlist switch, skip request)
     Interrupted,
     Failed(String),
+    // NOTE: the pcm consumer is gone, so decoding cannot make progress
+    Closed,
 }
 
 // NOTE: decodes any MediaSource and feeds interleaved 48 kHz stereo PCM blocks
@@ -240,8 +242,8 @@ fn finish(cancel: &CancellationToken, clock: &Clock, segment: Segment) -> Outcom
     if superseded(cancel, clock, segment) {
         Outcome::Interrupted
     } else {
-        log::error!("pump: pcm channel closed (consumer gone)");
-        Outcome::Failed("pcm channel closed".to_string())
+        log::warn!("pump: pcm channel closed (consumer gone)");
+        Outcome::Closed
     }
 }
 

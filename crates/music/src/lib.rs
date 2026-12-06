@@ -7,6 +7,7 @@ mod pipeline;
 mod player;
 mod playlist;
 mod pump;
+mod queue;
 mod radio;
 mod streamer;
 
