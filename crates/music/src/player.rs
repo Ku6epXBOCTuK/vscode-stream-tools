@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::nonpoison::{Mutex, RwLock};
@@ -6,9 +5,10 @@ use std::sync::nonpoison::{Mutex, RwLock};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Playlist;
+use crate::config::{KIND_NETWORK_RADIO, Playlist};
 use crate::pipeline::{self, Clock};
-use crate::{audio, pump, radio};
+use crate::playlist::Cache;
+use crate::{pump, radio};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -77,30 +77,8 @@ struct Ctx {
     clock: Clock,
     cancel: Arc<Mutex<CancellationToken>>,
     pcm_tx: mpsc::Sender<pipeline::Block>,
+    cache: Cache,
     on_track_change: crate::api::TrackChangeHook,
-}
-
-fn build_queue(playlist: &Playlist) -> Result<Vec<PathBuf>, String> {
-    log::debug!(
-        "building queue for playlist '{}' ({}): {}",
-        playlist.name,
-        playlist.kind,
-        playlist.path
-    );
-    match playlist.kind.as_str() {
-        "local_folder" => {
-            let files = audio::scan_folder(std::path::Path::new(&playlist.path))
-                .map_err(|e| format!("cannot scan '{}': {e}", playlist.path))?;
-            if files.is_empty() {
-                Err(format!("folder has no audio files: {}", playlist.path))
-            } else {
-                log::info!("queue for '{}': {} tracks", playlist.name, files.len());
-                Ok(files)
-            }
-        }
-        "network_radio" => Ok(Vec::new()),
-        other => Err(format!("unknown playlist type: {other}")),
-    }
 }
 
 fn resolve(
@@ -137,18 +115,18 @@ fn on_radio(playlists: &SharedPlaylists, state: &Shared) -> bool {
     playlists
         .read()
         .get(index)
-        .map(|p| p.kind == "network_radio")
+        .map(|p| p.kind == KIND_NETWORK_RADIO)
         .unwrap_or(false)
 }
 
 pub struct PlayerSetup {
     pub playlists: SharedPlaylists,
     pub start_index: usize,
-    pub queue: Vec<PathBuf>,
     pub volume: f32,
     pub shuffle: SharedShuffle,
     pub pcm_tx: mpsc::Sender<pipeline::Block>,
     pub clock: Clock,
+    pub cache: Cache,
     pub on_track_change: crate::api::TrackChangeHook,
 }
 
@@ -156,11 +134,11 @@ pub fn spawn(setup: PlayerSetup) -> (Shared, mpsc::Sender<Command>) {
     let PlayerSetup {
         playlists,
         start_index,
-        queue,
         volume,
         shuffle,
         pcm_tx,
         clock,
+        cache,
         on_track_change,
     } = setup;
     let state = Arc::new(RwLock::new(PlayerState {
@@ -178,6 +156,7 @@ pub fn spawn(setup: PlayerSetup) -> (Shared, mpsc::Sender<Command>) {
         clock,
         cancel: Arc::new(Mutex::new(CancellationToken::new())),
         pcm_tx,
+        cache,
         on_track_change,
     };
 
@@ -192,12 +171,11 @@ pub fn spawn(setup: PlayerSetup) -> (Shared, mpsc::Sender<Command>) {
     ));
 
     log::info!(
-        "player task started: start index {}, queue {} tracks, volume {:.2}",
+        "player task started: start index {}, volume {:.2}",
         start_index,
-        queue.len(),
         volume
     );
-    tokio::spawn(play(intent_rx, ctx, queue, start_index));
+    tokio::spawn(play(intent_rx, ctx, start_index));
 
     (state, cmd_tx)
 }
@@ -316,12 +294,22 @@ fn notify_track_change(
     (on_track_change)(format_track_message(identity, duration));
 }
 
-async fn play(
-    mut intents: mpsc::UnboundedReceiver<Intent>,
-    ctx: Ctx,
-    mut queue: Vec<PathBuf>,
-    mut pl_idx: usize,
-) {
+async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_index: usize) {
+    let mut pl_idx = start_index;
+    let start_playlist = {
+        let playlists = ctx.playlists.read();
+        playlists.get(start_index).cloned()
+    };
+    let mut queue = match start_playlist {
+        Some(playlist) => match ctx.cache.queue(&playlist).await {
+            Ok(tracks) => tracks,
+            Err(e) => {
+                log::error!("cannot load playlist '{}': {e}", playlist.name);
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
     let mut order: Vec<usize> = (0..queue.len()).collect();
     let mut pos = 0usize;
     let mut switch: Option<usize> = None;
@@ -377,36 +365,38 @@ async fn play(
 
         if let Some(new_idx) = switch.take() {
             log::info!("switching to playlist index {new_idx}");
-            match playlists.get(new_idx).map(build_queue) {
-                Some(Ok(q)) => {
-                    queue = q;
-                    pl_idx = new_idx;
-                    pos = 0;
-                    order = (0..queue.len()).collect();
-                    if shuffle {
-                        fastrand::shuffle(&mut order);
+            match playlists.get(new_idx).cloned() {
+                Some(playlist) => match ctx.cache.queue(&playlist).await {
+                    Ok(tracks) => {
+                        queue = tracks;
+                        pl_idx = new_idx;
+                        pos = 0;
+                        order = (0..queue.len()).collect();
+                        if shuffle {
+                            fastrand::shuffle(&mut order);
+                        }
+                        {
+                            let mut s = ctx.state.write();
+                            s.playlist_index = pl_idx;
+                        }
+                        log::info!(
+                            "switched playlist: '{}' (index {}, {} tracks)",
+                            playlist.name,
+                            pl_idx,
+                            queue.len()
+                        );
                     }
-                    {
-                        let mut s = ctx.state.write();
-                        s.playlist_index = pl_idx;
+                    Err(e) => {
+                        let current = playlists
+                            .get(pl_idx)
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("unknown");
+                        log::error!(
+                            "cannot switch to playlist index {new_idx} ('{}'): {e}; keeping playlist '{current}'",
+                            playlist.name
+                        );
                     }
-                    log::info!(
-                        "switched playlist: '{}' (index {}, {} tracks)",
-                        playlists[pl_idx].name,
-                        pl_idx,
-                        queue.len()
-                    );
-                }
-                Some(Err(e)) => {
-                    let current = playlists
-                        .get(pl_idx)
-                        .map(|p| p.name.as_str())
-                        .unwrap_or("unknown");
-                    log::error!(
-                        "cannot switch to playlist index {new_idx} ('{}'): {e}; keeping playlist '{current}'",
-                        playlists[new_idx].name
-                    );
-                }
+                },
                 None => log::error!(
                     "playlist index {new_idx} no longer exists ({} configured), staying on index {pl_idx}",
                     playlists.len()
@@ -430,7 +420,7 @@ async fn play(
         }
 
         if let Some(pl) = playlists.get(pl_idx)
-            && pl.kind == "network_radio"
+            && pl.kind == KIND_NETWORK_RADIO
         {
             {
                 let mut s = ctx.state.write();

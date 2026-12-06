@@ -183,7 +183,8 @@ async fn main() {
         }
     };
 
-    let music = match Music::start(music_config, music_hook, track_hook) {
+    let music_cache = music::Cache::open(config::playlist_cache_path());
+    let music = match Music::start(music_config, music_cache, music_hook, track_hook) {
         Ok(music) => music,
         Err(e) => {
             log::error!("cannot start the music player: {e}");

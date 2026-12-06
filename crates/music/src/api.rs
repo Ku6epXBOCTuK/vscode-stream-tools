@@ -1,5 +1,3 @@
-use std::path::Path as FsPath;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::nonpoison::RwLock;
@@ -13,10 +11,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::audio;
 use crate::config::{KIND_LOCAL_FOLDER, KIND_NETWORK_RADIO, MusicConfig, Playlist};
 use crate::pipeline;
 use crate::player;
+use crate::playlist;
 use crate::streamer;
 
 pub type ChangeHook = Arc<dyn Fn(MusicConfig) + Send + Sync>;
@@ -28,6 +26,7 @@ pub struct MusicState {
     playlists: player::SharedPlaylists,
     shuffle: player::SharedShuffle,
     cmd_tx: mpsc::Sender<player::Command>,
+    cache: playlist::Cache,
     on_change: ChangeHook,
 }
 
@@ -68,23 +67,24 @@ pub struct Music {
 impl Music {
     pub fn start(
         config: MusicConfig,
+        cache: playlist::Cache,
         on_change: ChangeHook,
         on_track_change: TrackChangeHook,
     ) -> Result<Self, String> {
-        let queue = initial_queue(&config);
         let (pcm_tx, pcm_rx) = pipeline::channel();
         let clock = pipeline::Clock::default();
+        cache.retain(&config.playlists);
         let playlists: player::SharedPlaylists = Arc::new(RwLock::new(config.playlists.clone()));
         let shuffle: player::SharedShuffle =
             Arc::new(std::sync::atomic::AtomicBool::new(config.shuffle));
         let (player_state, cmd_tx) = player::spawn(player::PlayerSetup {
             playlists: playlists.clone(),
             start_index: config.current_playlist_index,
-            queue,
             volume: config.volume,
             shuffle: shuffle.clone(),
             pcm_tx,
             clock: clock.clone(),
+            cache: cache.clone(),
             on_track_change,
         });
         let audio = streamer::start_encoder(pcm_rx, player_state.clone(), clock)
@@ -97,6 +97,7 @@ impl Music {
                 playlists,
                 shuffle,
                 cmd_tx,
+                cache,
                 on_change,
             }),
         })
@@ -108,47 +109,6 @@ impl Music {
 
     pub fn snapshot(&self) -> MusicConfig {
         self.state.snapshot()
-    }
-}
-
-fn initial_queue(config: &MusicConfig) -> Vec<PathBuf> {
-    let Some(playlist) = config.playlists.get(config.current_playlist_index) else {
-        log::warn!("no playlists configured: the queue is empty");
-        return Vec::new();
-    };
-    match playlist.kind.as_str() {
-        KIND_NETWORK_RADIO => {
-            log::info!(
-                "start playlist[{}] '{}' is a radio station: {}",
-                config.current_playlist_index,
-                playlist.name,
-                playlist.path
-            );
-            Vec::new()
-        }
-        KIND_LOCAL_FOLDER => {
-            log::info!(
-                "start playlist[{}] '{}' local folder: {}",
-                config.current_playlist_index,
-                playlist.name,
-                playlist.path
-            );
-            match audio::scan_folder(FsPath::new(&playlist.path)) {
-                Ok(files) => files,
-                Err(e) => {
-                    log::error!("failed to scan playlist folder {}: {e}", playlist.path);
-                    Vec::new()
-                }
-            }
-        }
-        other => {
-            log::error!(
-                "unknown playlist type '{other}' for playlist[{}] '{}'",
-                config.current_playlist_index,
-                playlist.name
-            );
-            Vec::new()
-        }
     }
 }
 
@@ -324,18 +284,14 @@ struct AddPlaylistRequest {
     path: String,
 }
 
-fn validate_playlist(kind: &str, path: &str) -> Result<(), String> {
-    match kind {
-        KIND_LOCAL_FOLDER => match audio::scan_folder(FsPath::new(path)) {
-            Ok(files) if files.is_empty() => Err(format!("no audio files in '{path}'")),
-            Ok(_) => Ok(()),
-            Err(e) => Err(format!("cannot scan '{path}': {e}")),
-        },
+async fn validate_playlist(cache: &playlist::Cache, playlist: &Playlist) -> Result<(), String> {
+    match playlist.kind.as_str() {
+        KIND_LOCAL_FOLDER => cache.refresh(playlist).await.map(|_| ()),
         KIND_NETWORK_RADIO => {
-            if path.starts_with("http://") || path.starts_with("https://") {
+            if playlist.path.starts_with("http://") || playlist.path.starts_with("https://") {
                 Ok(())
             } else {
-                Err(format!("'{path}' is not an http(s) URL"))
+                Err(format!("'{}' is not an http(s) URL", playlist.path))
             }
         }
         other => Err(format!("unknown type '{other}'")),
@@ -346,25 +302,26 @@ async fn add_playlist_handler(
     State(state): State<Arc<MusicState>>,
     Json(req): Json<AddPlaylistRequest>,
 ) -> StatusCode {
-    let name = req.name.trim();
-    let path = req.path.trim();
+    let name = req.name.trim().to_string();
+    let path = req.path.trim().to_string();
     if name.is_empty() || path.is_empty() {
         log::warn!("add playlist rejected: empty name or path");
         return StatusCode::BAD_REQUEST;
     }
 
-    if let Err(e) = validate_playlist(&req.kind, path) {
+    let playlist = Playlist {
+        name: name.clone(),
+        kind: req.kind,
+        path,
+    };
+    if let Err(e) = validate_playlist(&state.cache, &playlist).await {
         log::warn!("add playlist rejected: {e}");
         return StatusCode::BAD_REQUEST;
     }
 
     {
         let mut playlists = state.playlists.write();
-        playlists.push(Playlist {
-            name: name.to_string(),
-            kind: req.kind,
-            path: path.to_string(),
-        });
+        playlists.push(playlist);
         log::info!(
             "added playlist '{}' at index {} (total playlists: {})",
             name,
@@ -387,13 +344,12 @@ async fn update_playlist_handler(
     Path(index): Path<usize>,
     Json(req): Json<UpdatePlaylistRequest>,
 ) -> StatusCode {
-    let updated = {
-        let mut playlists = state.playlists.write();
+    let (current, name, path) = {
+        let playlists = state.playlists.read();
         let Some(playlist) = playlists.get(index).cloned() else {
             log::warn!("update playlist rejected: index {index} does not exist");
             return StatusCode::NOT_FOUND;
         };
-
         let name = match req.name.as_deref() {
             Some(raw) => raw.trim().to_string(),
             None => playlist.name.clone(),
@@ -402,30 +358,40 @@ async fn update_playlist_handler(
             Some(raw) => raw.trim().to_string(),
             None => playlist.path.clone(),
         };
-        if name.is_empty() || path.is_empty() {
-            log::warn!("update playlist rejected: empty name or path");
-            return StatusCode::BAD_REQUEST;
-        }
-
-        let path_changed = path != playlist.path;
-        if path_changed && let Err(e) = validate_playlist(&playlist.kind, &path) {
-            log::warn!("update playlist rejected: {e}");
-            return StatusCode::BAD_REQUEST;
-        }
-
-        let updated = Playlist {
-            name,
-            kind: playlist.kind,
-            path,
-        };
-        playlists[index] = updated.clone();
-        (updated, path_changed)
+        (playlist, name, path)
     };
+    if name.is_empty() || path.is_empty() {
+        log::warn!("update playlist rejected: empty name or path");
+        return StatusCode::BAD_REQUEST;
+    }
 
-    let (updated, path_changed) = updated;
-    let current = state.player.read().playlist_index;
+    let path_changed = path != current.path;
+    let updated = Playlist {
+        name,
+        kind: current.kind.clone(),
+        path,
+    };
+    if path_changed && let Err(e) = validate_playlist(&state.cache, &updated).await {
+        log::warn!("update playlist rejected: {e}");
+        return StatusCode::BAD_REQUEST;
+    }
+
+    {
+        let mut playlists = state.playlists.write();
+        let Some(slot) = playlists.get_mut(index) else {
+            log::warn!("update playlist rejected: index {index} no longer exists");
+            return StatusCode::NOT_FOUND;
+        };
+        *slot = updated.clone();
+    }
+    if path_changed {
+        let playlists = state.playlists.read().clone();
+        state.cache.prune(&playlists).await;
+    }
+
+    let active = state.player.read().playlist_index;
     if path_changed
-        && index == current
+        && index == active
         && state
             .cmd_tx
             .try_send(player::Command::SwitchTo(index))
@@ -458,7 +424,9 @@ async fn delete_playlist_handler(
         }
         playlists.remove(index)
     };
-    let remaining = state.playlists.read().len();
+    let remaining_playlists = state.playlists.read().clone();
+    let remaining = remaining_playlists.len();
+    state.cache.prune(&remaining_playlists).await;
 
     let current = state.player.read().playlist_index;
     if index < current {
@@ -493,6 +461,7 @@ mod tests {
         let sink = saved.clone();
         let music = Music::start(
             config,
+            crate::playlist::Cache::memory(),
             Arc::new(move |config| sink.lock().push(config)),
             Arc::new(|_| {}),
         )
@@ -605,5 +574,43 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn adding_a_local_playlist_writes_the_cache_file() {
+        let dir = std::env::temp_dir().join(format!("stream-tools-api-{}", fastrand::u64(..)));
+        let folder = dir.join("music");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join("a.mp3"), b"").expect("audio file");
+        let cache_path = dir.join("playlist-cache.json");
+
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let music = Music::start(
+            MusicConfig::default(),
+            crate::playlist::Cache::open(cache_path.clone()),
+            Arc::new(move |config| sink.lock().push(config)),
+            Arc::new(|_| {}),
+        )
+        .expect("music must start");
+
+        let body = serde_json::json!({
+            "name": "lib",
+            "type": KIND_LOCAL_FOLDER,
+            "path": folder.display().to_string(),
+        })
+        .to_string();
+        let response = router(music.state())
+            .oneshot(json_request("POST", "/music/playlists", &body))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = std::fs::read_to_string(&cache_path).expect("cache file");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let tracks = value["entries"][0]["tracks"].as_array().expect("tracks");
+        assert_eq!(tracks.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

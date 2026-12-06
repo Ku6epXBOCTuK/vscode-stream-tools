@@ -64,6 +64,10 @@ pub fn assets_dir() -> PathBuf {
     exe_dir().join("assets")
 }
 
+pub fn playlist_cache_path() -> PathBuf {
+    exe_dir().join("playlist-cache.json")
+}
+
 pub fn backup_path_of_config() -> PathBuf {
     backup_path(&config_path())
 }

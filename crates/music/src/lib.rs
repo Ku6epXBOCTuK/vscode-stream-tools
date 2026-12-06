@@ -5,9 +5,11 @@ mod audio;
 mod config;
 mod pipeline;
 mod player;
+mod playlist;
 mod pump;
 mod radio;
 mod streamer;
 
 pub use api::{ChangeHook, Music, MusicState, TrackChangeHook, router};
 pub use config::{KIND_LOCAL_FOLDER, KIND_NETWORK_RADIO, MusicConfig, Playlist};
+pub use playlist::Cache;
