@@ -3,6 +3,7 @@
 mod api;
 mod audio;
 mod config;
+mod pipeline;
 mod player;
 mod pump;
 mod radio;

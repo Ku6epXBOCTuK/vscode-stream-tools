@@ -7,12 +7,13 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::pipeline::{self, Clock};
 use crate::pump;
 
-// NOTE: live sources arrive in real time, so the pipeline buffer stays near
-// empty without an initial prebuffer; hold back this many blocks (~3 s)
-// at session start to absorb network jitter
-const PREBUFFER_BLOCKS: usize = 36;
+// NOTE: live sources arrive in real time, so the pipeline queue stays near
+// empty without an initial prebuffer; hold back this many blocks (~1 s) at
+// session start to absorb network jitter
+const PREBUFFER_BLOCKS: usize = 12;
 
 // NOTE: a station that accepted the connection but never answered used to
 // park the player until the OS gave up, so the whole request is capped here
@@ -108,12 +109,13 @@ async fn sleep_or_cancel(cancel: &CancellationToken, duration: Duration) -> bool
 // keeps failing; reconnects on its own between those two events
 pub async fn run(
     url: &str,
-    pcm_tx: &mpsc::Sender<Vec<f32>>,
+    blocks: &mpsc::Sender<pipeline::Block>,
+    clock: &Clock,
     cancel: &CancellationToken,
 ) -> Outcome {
     let mut failures: u32 = 0;
     loop {
-        if pcm_tx.is_closed() {
+        if blocks.is_closed() {
             log::warn!("radio: pcm channel closed, stopping");
             return Outcome::Closed;
         }
@@ -156,10 +158,17 @@ pub async fn run(
             current: None,
             pos: 0,
         };
-        let pump_tx = pcm_tx.clone();
+        let pump_blocks = blocks.clone();
+        let pump_clock = clock.clone();
         let pump_cancel = cancel.clone();
         let decode_handle = tokio::task::spawn_blocking(move || {
-            pump::pump(Box::new(reader), &pump_tx, &pump_cancel, PREBUFFER_BLOCKS)
+            pump::pump(
+                Box::new(reader),
+                &pump_blocks,
+                &pump_clock,
+                &pump_cancel,
+                PREBUFFER_BLOCKS,
+            )
         });
 
         let mut stream = response.bytes_stream();
@@ -205,7 +214,7 @@ pub async fn run(
         if cancel.is_cancelled() {
             return Outcome::Interrupted;
         }
-        if pcm_tx.is_closed() {
+        if blocks.is_closed() {
             log::warn!("radio: pcm channel closed, stopping");
             return Outcome::Closed;
         }

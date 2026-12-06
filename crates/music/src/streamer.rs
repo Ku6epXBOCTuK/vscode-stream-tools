@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::nonpoison::RwLock;
-use std::time::Duration;
 
 use bytes::Bytes;
 use flacenc::bitsink::ByteSink;
@@ -11,27 +10,59 @@ use flacenc::config::Encoder as EncoderConfig;
 use flacenc::encode_fixed_size_frame;
 use flacenc::error::Verify;
 use flacenc::source::{Fill, FrameBuf};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::audio;
+use crate::pipeline::{self, Block, Clock, Segment};
 use crate::player::{self, Status};
 
-pub const BLOCK_SIZE: usize = 4096;
-const BROADCAST_CAPACITY: usize = 512;
+// NOTE: bounded playback-ahead for a slow subscriber; a client that falls
+// further behind skips chunks instead of replaying seconds of history
+const BROADCAST_CAPACITY: usize = 16;
 // NOTE: burst-on-connect is ~0.5 s: clients are local, so a small burst keeps
-// volume and track changes responsive; raise the capacity for remote listeners
+// track changes responsive
 const RECENT_CAPACITY: usize = 6;
 
+#[derive(Clone)]
+pub struct Chunk {
+    pub segment: Segment,
+    pub bytes: Bytes,
+}
+
 pub struct SharedAudio {
-    pub tx: broadcast::Sender<Bytes>,
+    pub tx: broadcast::Sender<Chunk>,
     pub header: Bytes,
-    pub recent: Arc<RwLock<VecDeque<Bytes>>>,
+    pub recent: Arc<RwLock<VecDeque<Chunk>>>,
+    pub clock: Clock,
+}
+
+enum Tick {
+    Live(Block),
+    Superseded,
+    Starved,
+}
+
+// NOTE: segment is compared per block, never once per iteration: a cut that
+// lands mid-iteration must not reject the blocks of the segment it opened
+fn next_block(rx: &mut mpsc::Receiver<Block>, clock: &Clock) -> Tick {
+    let mut superseded = false;
+    while let Ok(block) = rx.try_recv() {
+        if block.segment == clock.current() {
+            return Tick::Live(block);
+        }
+        superseded = true;
+    }
+    if superseded {
+        Tick::Superseded
+    } else {
+        Tick::Starved
+    }
 }
 
 pub fn start_encoder(
-    mut pcm_rx: mpsc::Receiver<Vec<f32>>,
+    mut pcm_rx: mpsc::Receiver<Block>,
     player: player::Shared,
-    mut epoch_rx: watch::Receiver<u64>,
+    clock: Clock,
 ) -> Result<SharedAudio, Box<dyn Error>> {
     let encoder_config = EncoderConfig::default()
         .into_verified()
@@ -41,7 +72,7 @@ pub fn start_encoder(
         .map_err(|e| format!("failed to create FLAC stream: {e}"))?;
     stream
         .stream_info_mut()
-        .set_block_sizes(BLOCK_SIZE, BLOCK_SIZE)
+        .set_block_sizes(pipeline::BLOCK_SIZE, pipeline::BLOCK_SIZE)
         .map_err(|e| format!("invalid FLAC block size: {e}"))?;
     stream
         .stream_info_mut()
@@ -55,18 +86,18 @@ pub fn start_encoder(
         .map_err(|e| format!("FLAC header write failed: {e}"))?;
     let header = Bytes::copy_from_slice(header_sink.as_slice());
 
-    let (tx, _) = broadcast::channel::<Bytes>(BROADCAST_CAPACITY);
-    let recent: Arc<RwLock<VecDeque<Bytes>>> = Arc::new(RwLock::new(VecDeque::new()));
+    let (tx, _) = broadcast::channel::<Chunk>(BROADCAST_CAPACITY);
+    let recent: Arc<RwLock<VecDeque<Chunk>>> = Arc::new(RwLock::new(VecDeque::new()));
 
     let producer_tx = tx.clone();
     let producer_recent = recent.clone();
+    let producer_clock = clock.clone();
     tokio::spawn(async move {
-        let block_duration = Duration::from_secs_f64(BLOCK_SIZE as f64 / audio::TARGET_RATE as f64);
+        let block_duration = pipeline::block_duration();
         let mut next_deadline = tokio::time::Instant::now();
         let mut frame_number: usize = 0;
         let mut underruns: u64 = 0;
-        epoch_rx.borrow_and_update();
-        let mut framebuf = match FrameBuf::with_size(2, BLOCK_SIZE) {
+        let mut framebuf = match FrameBuf::with_size(2, pipeline::BLOCK_SIZE) {
             Ok(fb) => fb,
             Err(e) => {
                 log::error!("failed to allocate FLAC frame buffer: {e}");
@@ -75,56 +106,47 @@ pub fn start_encoder(
         };
         log::info!(
             "encoder loop started (block {} frames, {} ms per frame)",
-            BLOCK_SIZE,
+            pipeline::BLOCK_SIZE,
             block_duration.as_millis()
         );
 
         loop {
-            if epoch_rx.has_changed().unwrap_or(false) {
-                let epoch = *epoch_rx.borrow_and_update();
-                let mut dropped = 0u64;
-                while pcm_rx.try_recv().is_ok() {
-                    dropped += 1;
-                }
-                log::info!("source switched (epoch {epoch}), flushed {dropped} stale blocks");
-            }
-
             let (playing, volume) = {
                 let s = player.read();
                 (matches!(s.status, Status::Playing), s.volume)
             };
 
-            let block: Vec<f32> = if playing {
-                match pcm_rx.try_recv() {
-                    Ok(b) => {
+            let (samples, segment) = if playing {
+                match next_block(&mut pcm_rx, &producer_clock) {
+                    Tick::Live(block) => {
                         if underruns > 0 {
-                            eprintln!("pcm recovered after {underruns} starved blocks");
+                            log::info!("pcm recovered after {underruns} starved blocks");
                             underruns = 0;
                         }
-                        b
+                        (block.samples, block.segment)
                     }
-                    Err(_) => {
+                    Tick::Superseded => (pipeline::silence(), producer_clock.current()),
+                    Tick::Starved => {
                         underruns += 1;
                         if underruns == 1 || underruns.is_multiple_of(500) {
-                            log::warn!(
-                                "pcm underrun: encoder starved ({underruns} blocks, playback status {})",
-                                if playing { "playing" } else { "paused/stopped" }
-                            );
+                            log::warn!("pcm underrun: encoder starved ({underruns} blocks)");
                         }
-                        vec![0.0; BLOCK_SIZE * 2]
+                        (pipeline::silence(), producer_clock.current())
                     }
                 }
             } else {
-                vec![0.0; BLOCK_SIZE * 2]
+                // NOTE: the queue keeps its blocks while paused, so resume replays at most
+                // QUEUE_BLOCKS; cutting a segment here would reject the live pump's blocks
+                (pipeline::silence(), producer_clock.current())
             };
 
-            let mut ints = Vec::with_capacity(BLOCK_SIZE * 2);
-            for s in block {
+            let mut ints = Vec::with_capacity(pipeline::BLOCK_SIZE * 2);
+            for s in samples {
                 ints.push((s.clamp(-1.0, 1.0) * volume * i16::MAX as f32) as i32);
             }
 
             if let Err(e) = framebuf.fill_interleaved(&ints) {
-                eprintln!("failed to fill FLAC frame buffer: {e}");
+                log::error!("failed to fill FLAC frame buffer: {e}");
                 return;
             }
 
@@ -136,7 +158,7 @@ pub fn start_encoder(
             ) {
                 Ok(frame) => frame,
                 Err(e) => {
-                    eprintln!("FLAC frame encode failed: {e}");
+                    log::error!("FLAC frame encode failed: {e}");
                     frame_number += 1;
                     continue;
                 }
@@ -145,12 +167,15 @@ pub fn start_encoder(
 
             let mut sink = ByteSink::new();
             if let Err(e) = frame.write(&mut sink) {
-                eprintln!("FLAC frame write failed: {e}");
+                log::error!("FLAC frame write failed: {e}");
                 continue;
             }
-            let bytes = Bytes::copy_from_slice(sink.as_slice());
+            let chunk = Chunk {
+                segment,
+                bytes: Bytes::copy_from_slice(sink.as_slice()),
+            };
 
-            let _ = producer_tx.send(bytes.clone());
+            let _ = producer_tx.send(chunk.clone());
             if producer_tx.receiver_count() > 0 && frame_number.is_multiple_of(1000) {
                 log::debug!(
                     "frame {frame_number} broadcast to {} subscriber(s)",
@@ -159,7 +184,7 @@ pub fn start_encoder(
             }
             {
                 let mut queue = producer_recent.write();
-                queue.push_back(bytes);
+                queue.push_back(chunk);
                 while queue.len() > RECENT_CAPACITY {
                     queue.pop_front();
                 }
@@ -170,5 +195,57 @@ pub fn start_encoder(
         }
     });
 
-    Ok(SharedAudio { tx, header, recent })
+    Ok(SharedAudio {
+        tx,
+        header,
+        recent,
+        clock,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline;
+
+    fn block(segment: Segment, sample: f32) -> Block {
+        Block {
+            segment,
+            samples: vec![sample; 2],
+        }
+    }
+
+    #[test]
+    fn next_block_skips_superseded_segments() {
+        let (tx, mut rx) = pipeline::channel();
+        let clock = Clock::default();
+        let old = clock.current();
+        tx.try_send(block(old, 1.0)).expect("stale block");
+        clock.cut();
+        let live = clock.current();
+        tx.try_send(block(live, 2.0)).expect("live block");
+
+        match next_block(&mut rx, &clock) {
+            Tick::Live(delivered) => assert_eq!(delivered.samples, vec![2.0; 2]),
+            _ => panic!("a live block must be delivered"),
+        }
+        assert!(matches!(next_block(&mut rx, &clock), Tick::Starved));
+    }
+
+    #[test]
+    fn next_block_reports_superseded_when_only_stale_blocks_remain() {
+        let (tx, mut rx) = pipeline::channel();
+        let clock = Clock::default();
+        tx.try_send(block(clock.current(), 1.0))
+            .expect("stale block");
+        clock.cut();
+        assert!(matches!(next_block(&mut rx, &clock), Tick::Superseded));
+    }
+
+    #[test]
+    fn next_block_reports_a_starve_on_an_empty_queue() {
+        let (_tx, mut rx) = pipeline::channel();
+        let clock = Clock::default();
+        assert!(matches!(next_block(&mut rx, &clock), Tick::Starved));
+    }
 }

@@ -11,10 +11,11 @@ use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::audio;
 use crate::config::{KIND_LOCAL_FOLDER, KIND_NETWORK_RADIO, MusicConfig, Playlist};
+use crate::pipeline;
 use crate::player;
 use crate::streamer;
 
@@ -71,22 +72,22 @@ impl Music {
         on_track_change: TrackChangeHook,
     ) -> Result<Self, String> {
         let queue = initial_queue(&config);
-        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>(128);
-        let (epoch_tx, epoch_rx) = watch::channel(0u64);
+        let (pcm_tx, pcm_rx) = pipeline::channel();
+        let clock = pipeline::Clock::default();
         let playlists: player::SharedPlaylists = Arc::new(RwLock::new(config.playlists.clone()));
         let shuffle: player::SharedShuffle =
             Arc::new(std::sync::atomic::AtomicBool::new(config.shuffle));
-        let (player_state, cmd_tx) = player::spawn(
-            playlists.clone(),
-            config.current_playlist_index,
+        let (player_state, cmd_tx) = player::spawn(player::PlayerSetup {
+            playlists: playlists.clone(),
+            start_index: config.current_playlist_index,
             queue,
-            config.volume,
-            shuffle.clone(),
+            volume: config.volume,
+            shuffle: shuffle.clone(),
             pcm_tx,
-            epoch_tx,
+            clock: clock.clone(),
             on_track_change,
-        );
-        let audio = streamer::start_encoder(pcm_rx, player_state.clone(), epoch_rx)
+        });
+        let audio = streamer::start_encoder(pcm_rx, player_state.clone(), clock)
             .map_err(|e| format!("failed to start audio broadcast: {e}"))?;
 
         Ok(Self {
@@ -173,10 +174,11 @@ async fn stream_handler(State(state): State<Arc<MusicState>>) -> Response {
         "stream client connected (total subscribers: {})",
         state.audio.tx.receiver_count()
     );
+    let clock = state.audio.clock.clone();
     let (mut rx, snapshot) = {
         let recent = state.audio.recent.read();
         let rx = state.audio.tx.subscribe();
-        let snapshot: Vec<bytes::Bytes> = recent.iter().cloned().collect();
+        let snapshot: Vec<streamer::Chunk> = recent.iter().cloned().collect();
         (rx, snapshot)
     };
     let header_bytes = state.audio.header.clone();
@@ -184,14 +186,19 @@ async fn stream_handler(State(state): State<Arc<MusicState>>) -> Response {
     let body = async_stream::stream! {
         yield Ok::<bytes::Bytes, std::io::Error>(header_bytes);
         for chunk in snapshot {
-            yield Ok(chunk);
+            if chunk.segment == clock.current() {
+                yield Ok(chunk.bytes);
+            }
         }
         loop {
             match rx.recv().await {
-                Ok(chunk) => yield Ok(chunk),
+                Ok(chunk) => {
+                    if chunk.segment == clock.current() {
+                        yield Ok(chunk.bytes);
+                    }
+                }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     log::warn!("stream client lagged by {n} chunks");
-                    continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }

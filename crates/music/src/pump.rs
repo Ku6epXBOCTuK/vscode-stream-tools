@@ -12,27 +12,30 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::audio;
-use crate::streamer::BLOCK_SIZE;
+use crate::pipeline::{self, Block, Clock, Segment};
 
 const RESAMPLE_CHUNK: usize = 4096;
 
 pub enum Outcome {
     // NOTE: source ended (file finished / stream closed)
     Exhausted,
-    // NOTE: cancelled via the token (playlist switch, skip request)
+    // NOTE: cancelled via the token or superseded by a clock cut
+    // (playlist switch, skip request)
     Interrupted,
     Failed(String),
 }
 
 // NOTE: decodes any MediaSource and feeds interleaved 48 kHz stereo PCM blocks
-// into the pipeline channel as they are produced. Runs in a blocking
-// thread; `cancel` is polled between blocks and before every send.
+// into the pipeline channel as they are produced. Runs in a blocking thread;
+// a cut on the clock and `cancel` both stop it before the next send.
 pub fn pump(
     source: Box<dyn MediaSource>,
-    pcm_tx: &mpsc::Sender<Vec<f32>>,
+    blocks: &mpsc::Sender<Block>,
+    clock: &Clock,
     cancel: &CancellationToken,
     prebuffer_blocks: usize,
 ) -> Outcome {
+    let segment = clock.current();
     let mss = MediaSourceStream::new(source, Default::default());
     let probed = match symphonia::default::get_probe().format(
         &Hint::new(),
@@ -73,13 +76,13 @@ pub fn pump(
     let mut left_q: VecDeque<f32> = VecDeque::new();
     let mut right_q: VecDeque<f32> = VecDeque::new();
     let mut out: VecDeque<f32> = VecDeque::new();
-    let mut prebuffer: Vec<Vec<f32>> = Vec::with_capacity(prebuffer_blocks);
+    let mut prebuffer: Vec<Block> = Vec::with_capacity(prebuffer_blocks);
     let mut prebuffering = prebuffer_blocks > 0;
     let started = std::time::Instant::now();
     let mut blocks_sent: u64 = 0;
 
     loop {
-        if cancel.is_cancelled() {
+        if superseded(cancel, clock, segment) {
             return Outcome::Interrupted;
         }
 
@@ -194,8 +197,12 @@ pub fn pump(
             }
         }
 
-        while out.len() >= BLOCK_SIZE * 2 {
-            let block: Vec<f32> = out.drain(..BLOCK_SIZE * 2).collect();
+        while out.len() >= pipeline::BLOCK_SIZE * 2 {
+            let block: Vec<f32> = out.drain(..pipeline::BLOCK_SIZE * 2).collect();
+            let block = Block {
+                segment,
+                samples: block,
+            };
             if prebuffering {
                 prebuffer.push(block);
                 if prebuffer.len() >= prebuffer_blocks {
@@ -203,16 +210,16 @@ pub fn pump(
                         "pump: prebuffer filled ({prebuffer_blocks} blocks), starting output"
                     );
                     for buffered in prebuffer.drain(..) {
-                        if !send_block(pcm_tx, buffered, cancel) {
-                            return finish(cancel);
+                        if !send_block(blocks, buffered, clock, cancel) {
+                            return finish(cancel, clock, segment);
                         }
                     }
                     prebuffering = false;
                 }
                 continue;
             }
-            if !send_block(pcm_tx, block, cancel) {
-                return finish(cancel);
+            if !send_block(blocks, block, clock, cancel) {
+                return finish(cancel, clock, segment);
             }
             blocks_sent += 1;
             if blocks_sent.is_multiple_of(1000) {
@@ -225,8 +232,12 @@ pub fn pump(
     }
 }
 
-fn finish(cancel: &CancellationToken) -> Outcome {
-    if cancel.is_cancelled() {
+fn superseded(cancel: &CancellationToken, clock: &Clock, segment: Segment) -> bool {
+    cancel.is_cancelled() || clock.current() != segment
+}
+
+fn finish(cancel: &CancellationToken, clock: &Clock, segment: Segment) -> Outcome {
+    if superseded(cancel, clock, segment) {
         Outcome::Interrupted
     } else {
         log::error!("pump: pcm channel closed (consumer gone)");
@@ -235,18 +246,18 @@ fn finish(cancel: &CancellationToken) -> Outcome {
 }
 
 // NOTE: try_send with a wait loop so a full channel (paused playback) does not
-// block cancellation forever
+// block cancellation forever; a cut releases the producer without the token
 fn send_block(
-    pcm_tx: &mpsc::Sender<Vec<f32>>,
-    block: Vec<f32>,
+    blocks: &mpsc::Sender<Block>,
+    mut block: Block,
+    clock: &Clock,
     cancel: &CancellationToken,
 ) -> bool {
-    let mut block = block;
     loop {
-        if cancel.is_cancelled() {
+        if superseded(cancel, clock, block.segment) {
             return false;
         }
-        match pcm_tx.try_send(block) {
+        match blocks.try_send(block) {
             Ok(()) => return true,
             Err(mpsc::error::TrySendError::Full(b)) => {
                 block = b;

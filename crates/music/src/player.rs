@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::nonpoison::{Mutex, RwLock};
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Playlist;
+use crate::pipeline::{self, Clock};
 use crate::{audio, pump, radio};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,9 +74,9 @@ struct Ctx {
     state: Shared,
     playlists: SharedPlaylists,
     shuffle: SharedShuffle,
+    clock: Clock,
     cancel: Arc<Mutex<CancellationToken>>,
-    pcm_tx: mpsc::Sender<Vec<f32>>,
-    epoch_tx: watch::Sender<u64>,
+    pcm_tx: mpsc::Sender<pipeline::Block>,
     on_track_change: crate::api::TrackChangeHook,
 }
 
@@ -140,17 +141,28 @@ fn on_radio(playlists: &SharedPlaylists, state: &Shared) -> bool {
         .unwrap_or(false)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn spawn(
-    playlists: SharedPlaylists,
-    start_index: usize,
-    initial_queue: Vec<PathBuf>,
-    volume: f32,
-    shuffle_flag: SharedShuffle,
-    pcm_tx: mpsc::Sender<Vec<f32>>,
-    epoch_tx: watch::Sender<u64>,
-    on_track_change: crate::api::TrackChangeHook,
-) -> (Shared, mpsc::Sender<Command>) {
+pub struct PlayerSetup {
+    pub playlists: SharedPlaylists,
+    pub start_index: usize,
+    pub queue: Vec<PathBuf>,
+    pub volume: f32,
+    pub shuffle: SharedShuffle,
+    pub pcm_tx: mpsc::Sender<pipeline::Block>,
+    pub clock: Clock,
+    pub on_track_change: crate::api::TrackChangeHook,
+}
+
+pub fn spawn(setup: PlayerSetup) -> (Shared, mpsc::Sender<Command>) {
+    let PlayerSetup {
+        playlists,
+        start_index,
+        queue,
+        volume,
+        shuffle,
+        pcm_tx,
+        clock,
+        on_track_change,
+    } = setup;
     let state = Arc::new(RwLock::new(PlayerState {
         status: Status::Playing,
         volume,
@@ -162,10 +174,10 @@ pub fn spawn(
     let ctx = Ctx {
         state: state.clone(),
         playlists: playlists.clone(),
-        shuffle: shuffle_flag,
+        shuffle,
+        clock,
         cancel: Arc::new(Mutex::new(CancellationToken::new())),
         pcm_tx,
-        epoch_tx,
         on_track_change,
     };
 
@@ -175,16 +187,17 @@ pub fn spawn(
         state.clone(),
         playlists.clone(),
         ctx.shuffle.clone(),
+        ctx.clock.clone(),
         ctx.cancel.clone(),
     ));
 
     log::info!(
         "player task started: start index {}, queue {} tracks, volume {:.2}",
         start_index,
-        initial_queue.len(),
+        queue.len(),
         volume
     );
-    tokio::spawn(play(intent_rx, ctx, initial_queue, start_index));
+    tokio::spawn(play(intent_rx, ctx, queue, start_index));
 
     (state, cmd_tx)
 }
@@ -198,6 +211,7 @@ async fn supervise(
     state: Shared,
     playlists: SharedPlaylists,
     shuffle_flag: SharedShuffle,
+    clock: Clock,
     cancel_slot: Arc<Mutex<CancellationToken>>,
 ) {
     while let Some(cmd) = cmd_rx.recv().await {
@@ -220,6 +234,7 @@ async fn supervise(
                 }
                 log::info!("command {}: skipping the current track", cmd.label());
                 let _ = intents.send(Intent::SkipTrack);
+                clock.cut();
                 cancel_current(&cancel_slot);
             }
             Command::NextPlaylist | Command::PrevPlaylist => {
@@ -230,11 +245,13 @@ async fn supervise(
                 };
                 log::info!("command {}: playlist switch requested", cmd.label());
                 let _ = intents.send(intent);
+                clock.cut();
                 cancel_current(&cancel_slot);
             }
             Command::SwitchTo(index) => {
                 log::info!("command {}: playlist switch requested", cmd.label());
                 let _ = intents.send(Intent::SwitchTo(index));
+                clock.cut();
                 cancel_current(&cancel_slot);
             }
         }
@@ -373,7 +390,6 @@ async fn play(
                         let mut s = ctx.state.write();
                         s.playlist_index = pl_idx;
                     }
-                    ctx.epoch_tx.send_modify(|e| *e += 1);
                     log::info!(
                         "switched playlist: '{}' (index {}, {} tracks)",
                         playlists[pl_idx].name,
@@ -422,7 +438,7 @@ async fn play(
             }
             notify_track_change(&ctx.on_track_change, &mut last_notified, &pl.name, None);
             log::info!("now playing: radio '{}' -> {}", pl.name, pl.path);
-            match radio::run(&pl.path, &ctx.pcm_tx, &token).await {
+            match radio::run(&pl.path, &ctx.pcm_tx, &ctx.clock, &token).await {
                 radio::Outcome::Interrupted => {
                     log::info!("radio stopped on request (playlist index {pl_idx})");
                     continue;
@@ -465,7 +481,15 @@ async fn play(
             .or_else(|| path.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let duration = track_duration(&path);
+        let probe_path = path.clone();
+        let duration = match tokio::task::spawn_blocking(move || track_duration(&probe_path)).await
+        {
+            Ok(duration) => duration,
+            Err(e) => {
+                log::warn!("track duration lookup failed for '{name}': {e}");
+                None
+            }
+        };
         {
             let mut s = ctx.state.write();
             s.current_track = Some(name.clone());
@@ -496,9 +520,10 @@ async fn play(
         );
 
         let pump_tx = ctx.pcm_tx.clone();
+        let pump_clock = ctx.clock.clone();
         let pump_cancel = token.clone();
         let mut handle = tokio::task::spawn_blocking(move || {
-            pump::pump(Box::new(file), &pump_tx, &pump_cancel, 0)
+            pump::pump(Box::new(file), &pump_tx, &pump_clock, &pump_cancel, 0)
         });
 
         let playlist_name = playlists
