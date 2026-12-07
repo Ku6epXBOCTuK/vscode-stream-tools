@@ -6,6 +6,11 @@ const AUDIO_EXTENSIONS: [&str; 6] = ["mp3", "flac", "wav", "aac", "m4a", "ogg"];
 
 #[cfg(test)]
 pub fn wav_bytes(frames: u32) -> Vec<u8> {
+    wav_bytes_with(frames, TARGET_RATE, |_| 0)
+}
+
+#[cfg(test)]
+pub fn wav_bytes_with(frames: u32, rate: u32, sample: impl Fn(u32) -> i16) -> Vec<u8> {
     let data_len = frames * 2;
     let mut bytes = Vec::with_capacity(44 + data_len as usize);
     bytes.extend_from_slice(b"RIFF");
@@ -14,13 +19,15 @@ pub fn wav_bytes(frames: u32) -> Vec<u8> {
     bytes.extend_from_slice(&16u32.to_le_bytes());
     bytes.extend_from_slice(&1u16.to_le_bytes());
     bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&48000u32.to_le_bytes());
-    bytes.extend_from_slice(&(48000u32 * 2).to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
     bytes.extend_from_slice(&2u16.to_le_bytes());
     bytes.extend_from_slice(&16u16.to_le_bytes());
     bytes.extend_from_slice(b"data");
     bytes.extend_from_slice(&data_len.to_le_bytes());
-    bytes.resize(44 + data_len as usize, 0);
+    for frame in 0..frames {
+        bytes.extend_from_slice(&sample(frame).to_le_bytes());
+    }
     bytes
 }
 

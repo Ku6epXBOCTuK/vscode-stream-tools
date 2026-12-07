@@ -46,6 +46,15 @@ pub fn silence() -> Vec<f32> {
     vec![0.0; BLOCK_SIZE * 2]
 }
 
+// NOTE: the FLAC encoder declares a fixed block size, so the last partial block
+// is zero-padded; a block still belongs to exactly one segment
+pub fn padded_block(segment: Segment, tail: &[f32]) -> Block {
+    let mut samples = vec![0.0; BLOCK_SIZE * 2];
+    let n = tail.len().min(samples.len());
+    samples[..n].copy_from_slice(&tail[..n]);
+    Block { segment, samples }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,5 +83,13 @@ mod tests {
     #[test]
     fn silence_is_one_stereo_block() {
         assert_eq!(silence().len(), BLOCK_SIZE * 2);
+    }
+
+    #[test]
+    fn padded_block_keeps_the_tail_and_the_fixed_size() {
+        let block = padded_block(Segment(7), &[1.0, -1.0, 0.5]);
+        assert_eq!(block.samples.len(), BLOCK_SIZE * 2);
+        assert_eq!(&block.samples[..3], &[1.0, -1.0, 0.5]);
+        assert!(block.samples[3..].iter().all(|sample| *sample == 0.0));
     }
 }
