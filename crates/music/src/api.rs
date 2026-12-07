@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::config::{KIND_LOCAL_FOLDER, KIND_NETWORK_RADIO, MusicConfig, Playlist};
 use crate::pipeline;
@@ -34,7 +34,7 @@ pub struct MusicState {
     player: player::Shared,
     playlists: player::SharedPlaylists,
     shuffle: player::SharedShuffle,
-    cmd_tx: mpsc::Sender<player::Command>,
+    cmd_tx: mpsc::Sender<player::CommandEnvelope>,
     cache: playlist::Cache,
     on_change: ChangeHook,
 }
@@ -57,9 +57,28 @@ impl MusicState {
         (self.on_change)(self.snapshot());
     }
 
-    fn wake(&self) {
-        if let Err(e) = self.cmd_tx.try_send(player::Command::Wake) {
-            log::error!("failed to wake the player: {e}");
+    async fn command(&self, cmd: player::Command, action: &str) -> StatusCode {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let envelope = player::CommandEnvelope {
+            command: cmd,
+            ack: Some(ack_tx),
+        };
+        if let Err(e) = self.cmd_tx.try_send(envelope) {
+            log::error!("failed to queue {action}: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        if ack_rx.await.is_err() {
+            log::error!("player stopped before it could acknowledge {action}");
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        log::info!("control: {action}");
+        StatusCode::OK
+    }
+
+    fn sources_changed(&self) {
+        let envelope = player::CommandEnvelope::new(player::Command::SourcesChanged);
+        if let Err(e) = self.cmd_tx.try_send(envelope) {
+            log::error!("failed to report the changed playlist sources: {e}");
         }
     }
 
@@ -205,17 +224,12 @@ async fn control_handler(
 ) -> StatusCode {
     match req.action.as_str() {
         "play" | "pause" | "stop" => {
-            let status = match req.action.as_str() {
-                "play" => player::Status::Playing,
-                "pause" => player::Status::Paused,
-                _ => player::Status::Stopped,
+            let cmd = match req.action.as_str() {
+                "play" => player::Command::Play,
+                "pause" => player::Command::Pause,
+                _ => player::Command::Stop,
             };
-            state.player.write().status = status;
-            if status == player::Status::Playing {
-                state.wake();
-            }
-            log::info!("control: {}", status.as_str());
-            StatusCode::OK
+            state.command(cmd, &req.action).await
         }
         "next_playlist" | "prev_playlist" | "next_track" | "toggle_shuffle" => {
             let cmd = match req.action.as_str() {
@@ -224,16 +238,7 @@ async fn control_handler(
                 "next_track" => player::Command::NextTrack,
                 _ => player::Command::ToggleShuffle,
             };
-            match state.cmd_tx.try_send(cmd) {
-                Ok(()) => {
-                    log::info!("control: {}", req.action);
-                    StatusCode::OK
-                }
-                Err(e) => {
-                    log::error!("failed to queue {}: {e}", req.action);
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
-            }
+            state.command(cmd, &req.action).await
         }
         other => {
             log::warn!("control: unknown action '{other}'");
@@ -352,7 +357,7 @@ async fn add_playlist_handler(
         );
     }
     state.persist();
-    state.wake();
+    state.sources_changed();
     StatusCode::OK
 }
 
@@ -383,7 +388,9 @@ async fn refresh_playlist_handler(
 
     state
         .cmd_tx
-        .try_send(player::Command::Refresh(index))
+        .try_send(player::CommandEnvelope::new(player::Command::Refresh(
+            index,
+        )))
         .map_err(|e| {
             log::error!("failed to queue the refresh of playlist index {index}: {e}");
             ApiError(
@@ -461,7 +468,9 @@ async fn update_playlist_handler(
         && index == active
         && state
             .cmd_tx
-            .try_send(player::Command::SwitchTo(index))
+            .try_send(player::CommandEnvelope::new(player::Command::SwitchTo(
+                index,
+            )))
             .is_err()
     {
         log::error!("failed to queue the reload of playlist index {index}");
@@ -472,7 +481,7 @@ async fn update_playlist_handler(
         updated.path
     );
     state.persist();
-    state.wake();
+    state.sources_changed();
     StatusCode::OK
 }
 
@@ -504,7 +513,9 @@ async fn delete_playlist_handler(
         state.player.write().playlist_index = next;
         if state
             .cmd_tx
-            .try_send(player::Command::SwitchTo(next))
+            .try_send(player::CommandEnvelope::new(player::Command::SwitchTo(
+                next,
+            )))
             .is_err()
         {
             log::error!("failed to queue the switch to playlist index {next}");
@@ -759,6 +770,55 @@ mod tests {
             .expect("error text")
             .to_string();
         assert!(error.contains("local folder playlist"));
+    }
+
+    #[tokio::test]
+    async fn control_commands_publish_the_status() {
+        let dir = std::env::temp_dir().join(format!("stream-tools-control-{}", fastrand::u64(..)));
+        let folder = dir.join("music");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join("a.wav"), crate::audio::wav_bytes(96_000)).expect("wav");
+        let config = MusicConfig {
+            playlists: vec![Playlist {
+                name: "music".to_string(),
+                kind: KIND_LOCAL_FOLDER.to_string(),
+                path: folder.display().to_string(),
+            }],
+            ..MusicConfig::default()
+        };
+        let (music, _saved) = start_with(config, crate::playlist::Cache::memory());
+        let router = router(music.state());
+
+        for (action, status) in [
+            ("pause", "paused"),
+            ("stop", "stopped"),
+            ("play", "playing"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(json_request(
+                    "POST",
+                    "/music/control",
+                    &format!(r#"{{"action":"{action}"}}"#),
+                ))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/music/now_playing")
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(body_json(response).await["status"], status);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

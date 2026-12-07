@@ -40,6 +40,15 @@ impl Queue {
         self.tracks.len() != before
     }
 
+    pub fn rewind(&mut self) {
+        let Some(last) = self.last.clone() else {
+            return;
+        };
+        if self.played.remove(&last) {
+            self.pending.push_front(last);
+        }
+    }
+
     pub fn set_shuffle(&mut self, shuffle: bool) {
         if self.shuffle == shuffle {
             return;
@@ -199,6 +208,18 @@ mod tests {
                 track("c")
             ]
         );
+    }
+
+    #[test]
+    fn rewinding_a_selected_track_replays_it() {
+        let mut queue = Queue::new(vec![track("a"), track("b")], false, None);
+
+        assert_eq!(queue.next(), Some(track("a")));
+        queue.rewind();
+        queue.rewind();
+
+        assert_eq!(queue.next(), Some(track("a")));
+        assert_eq!(queue.next(), Some(track("b")));
     }
 
     #[test]

@@ -135,8 +135,8 @@ pub fn start_encoder(
                     }
                 }
             } else {
-                // NOTE: the queue keeps its blocks while paused, so resume replays at most
-                // QUEUE_BLOCKS; cutting a segment here would reject the live pump's blocks
+                // NOTE: pause cuts the segment, so buffered blocks from the old source
+                // are dropped here instead of being replayed after resume
                 (pipeline::silence(), producer_clock.current())
             };
 

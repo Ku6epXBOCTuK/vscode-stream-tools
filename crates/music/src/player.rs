@@ -7,7 +7,7 @@ use std::sync::nonpoison::{Mutex, RwLock};
 use std::time::Duration;
 
 use symphonia::core::io::MediaSourceStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{KIND_NETWORK_RADIO, Playlist};
@@ -37,25 +37,31 @@ impl Status {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    Play,
+    Pause,
+    Stop,
+    SourcesChanged,
     NextPlaylist,
     PrevPlaylist,
     NextTrack,
     ToggleShuffle,
     SwitchTo(usize),
     Refresh(usize),
-    Wake,
 }
 
 impl Command {
     fn label(&self) -> String {
         match self {
+            Command::Play => "play".to_string(),
+            Command::Pause => "pause".to_string(),
+            Command::Stop => "stop".to_string(),
+            Command::SourcesChanged => "playlist sources changed".to_string(),
             Command::NextPlaylist => "next playlist".to_string(),
             Command::PrevPlaylist => "previous playlist".to_string(),
             Command::NextTrack => "next track".to_string(),
             Command::ToggleShuffle => "shuffle".to_string(),
             Command::SwitchTo(index) => format!("playlist {index}"),
             Command::Refresh(index) => format!("refresh of playlist {index}"),
-            Command::Wake => "playback wake".to_string(),
         }
     }
 }
@@ -64,12 +70,40 @@ impl Command {
 // reacts wherever it is parked instead of only between tracks
 #[derive(Clone, Copy, Debug)]
 enum Intent {
+    Play,
+    Pause,
+    Stop,
+    SourcesChanged,
     NextPlaylist,
     PrevPlaylist,
     SkipTrack,
     SwitchTo(usize),
     Refresh(usize),
-    Wake,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Play,
+    Pause,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Parked {
+    auto: bool,
+    replay: bool,
+}
+
+// NOTE: the ack lets a control request return only after its status is visible
+pub struct CommandEnvelope {
+    pub command: Command,
+    pub ack: Option<oneshot::Sender<()>>,
+}
+
+impl CommandEnvelope {
+    pub fn new(command: Command) -> Self {
+        Self { command, ack: None }
+    }
 }
 
 pub struct PlayerState {
@@ -152,31 +186,38 @@ fn drain(intents: &mut mpsc::UnboundedReceiver<Intent>) -> (Vec<Intent>, bool) {
 struct Applied {
     switch: Option<usize>,
     reload: bool,
+    skip: bool,
+    mode: Option<Mode>,
+    sources_changed: bool,
 }
 
 fn apply(intents: &[Intent], count: usize, pl_idx: usize, rotation: &mut Rotation) -> Applied {
     let mut applied = Applied::default();
-    if count == 0 {
-        return applied;
-    }
     for &intent in intents {
         match intent {
-            Intent::NextPlaylist => {
+            Intent::Play => applied.mode = Some(Mode::Play),
+            Intent::Pause => applied.mode = Some(Mode::Pause),
+            Intent::Stop => applied.mode = Some(Mode::Stop),
+            Intent::SourcesChanged => {
+                applied.sources_changed = true;
+                rotation.wake();
+            }
+            Intent::SkipTrack => applied.skip = true,
+            Intent::NextPlaylist if count > 0 => {
                 applied.switch = Some((applied.switch.unwrap_or(pl_idx) + 1) % count)
             }
-            Intent::PrevPlaylist => {
+            Intent::PrevPlaylist if count > 0 => {
                 applied.switch = Some((applied.switch.unwrap_or(pl_idx) + count - 1) % count)
             }
             Intent::SwitchTo(index) if index < count => applied.switch = Some(index),
             Intent::SwitchTo(index) => {
                 log::error!("ignoring a switch to playlist index {index}: only {count} configured");
             }
-            Intent::Refresh(index) if index == pl_idx => applied.reload = true,
+            Intent::Refresh(index) if count > 0 && index == pl_idx => applied.reload = true,
             Intent::Refresh(index) => {
                 log::debug!("ignoring a refresh of playlist index {index}: index {pl_idx} is live");
             }
-            Intent::Wake => rotation.wake(),
-            Intent::SkipTrack => {}
+            Intent::NextPlaylist | Intent::PrevPlaylist => {}
         }
     }
     applied
@@ -188,6 +229,75 @@ fn cancel_current(slot: &Mutex<CancellationToken>) {
 
 fn publish_index(ctx: &Ctx, index: usize) {
     ctx.state.write().playlist_index = index;
+}
+
+// NOTE: one park serves a user pause, a user stop and an exhausted circle.
+// Play resumes all three; a source update resumes only the exhausted one.
+async fn park(
+    intents: &mut mpsc::UnboundedReceiver<Intent>,
+    ctx: &Ctx,
+    rotation: &mut Rotation,
+    session: &mut Option<Session>,
+    last_notified: &mut Option<String>,
+    mut parked: Parked,
+) -> bool {
+    loop {
+        let Some(intent) = intents.recv().await else {
+            log::warn!("player command channel closed, player task exiting");
+            return false;
+        };
+        let count = ctx.playlists.read().len();
+        rotation.set_index(ctx.state.read().playlist_index);
+        rotation.clamp(count);
+
+        let applied = apply(
+            std::slice::from_ref(&intent),
+            count,
+            rotation.index(),
+            rotation,
+        );
+        if let Some(index) = applied.switch {
+            log::info!("switching to playlist index {index} while parked");
+            rotation.restart(index);
+            publish_index(ctx, index);
+            *session = None;
+            parked.replay = false;
+        }
+        if applied.reload {
+            *session = None;
+        }
+        if applied.reload || applied.skip {
+            parked.replay = false;
+        }
+        match applied.mode {
+            Some(Mode::Pause) => {
+                parked.auto = false;
+                parked.replay = true;
+                ctx.state.write().status = Status::Paused;
+                continue;
+            }
+            Some(Mode::Stop) => {
+                parked.auto = false;
+                parked.replay = true;
+                ctx.state.write().status = Status::Stopped;
+                continue;
+            }
+            Some(Mode::Play) => {}
+            None if !(applied.sources_changed && parked.auto) => continue,
+            None => {}
+        }
+
+        if parked.replay {
+            if let Some(session) = session.as_mut() {
+                session.queue.rewind();
+            }
+            *last_notified = None;
+        }
+        rotation.wake();
+        ctx.state.write().status = Status::Playing;
+        log::info!("playback resumed on a command or a playlist update");
+        return true;
+    }
 }
 
 fn miss(ctx: &Ctx, rotation: &mut Rotation, count: usize) {
@@ -295,7 +405,7 @@ pub struct PlayerSetup {
     pub on_track_change: crate::api::TrackChangeHook,
 }
 
-pub fn spawn(setup: PlayerSetup) -> (Shared, mpsc::Sender<Command>) {
+pub fn spawn(setup: PlayerSetup) -> (Shared, mpsc::Sender<CommandEnvelope>) {
     let PlayerSetup {
         playlists,
         start_index,
@@ -312,7 +422,7 @@ pub fn spawn(setup: PlayerSetup) -> (Shared, mpsc::Sender<Command>) {
         current_track: None,
         playlist_index: start_index,
     }));
-    let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(32);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<CommandEnvelope>(32);
     let (intent_tx, intent_rx) = mpsc::unbounded_channel::<Intent>();
     let ctx = Ctx {
         state: state.clone(),
@@ -345,11 +455,10 @@ pub fn spawn(setup: PlayerSetup) -> (Shared, mpsc::Sender<Command>) {
     (state, cmd_tx)
 }
 
-// NOTE: owns the command channel: every command becomes an intent plus a
-// cancellation of the live source, so a press never waits for the player
-// task to reach a checkpoint
+// NOTE: owns the command channel: commands become intents and, when they stop
+// a source, also cancel it here so a press never waits for a checkpoint
 async fn supervise(
-    mut cmd_rx: mpsc::Receiver<Command>,
+    mut cmd_rx: mpsc::Receiver<CommandEnvelope>,
     intents: mpsc::UnboundedSender<Intent>,
     state: Shared,
     playlists: SharedPlaylists,
@@ -357,7 +466,8 @@ async fn supervise(
     clock: Clock,
     cancel_slot: Arc<Mutex<CancellationToken>>,
 ) {
-    while let Some(cmd) = cmd_rx.recv().await {
+    while let Some(envelope) = cmd_rx.recv().await {
+        let cmd = envelope.command;
         match cmd {
             Command::ToggleShuffle => {
                 let now = !shuffle_flag.load(Ordering::Relaxed);
@@ -367,12 +477,32 @@ async fn supervise(
                     if now { "on" } else { "off" }
                 );
             }
-            Command::Wake => {
+            Command::Play => {
+                log::info!("command {}: playback requested", cmd.label());
+                let _ = intents.send(Intent::Play);
+                state.write().status = Status::Playing;
+            }
+            Command::Pause | Command::Stop => {
+                log::info!("command {}: stopping the current source", cmd.label());
+                let _ = intents.send(if matches!(cmd, Command::Pause) {
+                    Intent::Pause
+                } else {
+                    Intent::Stop
+                });
+                clock.cut();
+                cancel_current(&cancel_slot);
+                state.write().status = if matches!(cmd, Command::Pause) {
+                    Status::Paused
+                } else {
+                    Status::Stopped
+                };
+            }
+            Command::SourcesChanged => {
                 log::debug!(
-                    "command {}: resuming playback if it was parked",
+                    "command {}: retrying the sources if playback is parked",
                     cmd.label()
                 );
-                let _ = intents.send(Intent::Wake);
+                let _ = intents.send(Intent::SourcesChanged);
             }
             Command::NextTrack => {
                 let index = state.read().playlist_index;
@@ -385,12 +515,12 @@ async fn supervise(
                         "command {}: next track has no effect on a live stream",
                         cmd.label()
                     );
-                    continue;
+                } else {
+                    log::info!("command {}: skipping the current track", cmd.label());
+                    let _ = intents.send(Intent::SkipTrack);
+                    clock.cut();
+                    cancel_current(&cancel_slot);
                 }
-                log::info!("command {}: skipping the current track", cmd.label());
-                let _ = intents.send(Intent::SkipTrack);
-                clock.cut();
-                cancel_current(&cancel_slot);
             }
             Command::NextPlaylist | Command::PrevPlaylist => {
                 let intent = if matches!(cmd, Command::NextPlaylist) {
@@ -416,6 +546,9 @@ async fn supervise(
                 );
                 let _ = intents.send(Intent::Refresh(index));
             }
+        }
+        if let Some(ack) = envelope.ack {
+            let _ = ack.send(());
         }
     }
 
@@ -457,6 +590,38 @@ async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_inde
             session = None;
         }
 
+        if let Some(mode) = applied.mode
+            && mode != Mode::Play
+        {
+            if mode == Mode::Stop {
+                let mut s = ctx.state.write();
+                s.current_track = None;
+                s.status = Status::Stopped;
+            }
+            last_notified = None;
+            let parked = Parked {
+                auto: false,
+                replay: true,
+            };
+            if !park(
+                &mut intents,
+                &ctx,
+                &mut rotation,
+                &mut session,
+                &mut last_notified,
+                parked,
+            )
+            .await
+            {
+                return;
+            }
+            continue;
+        }
+        if applied.mode == Some(Mode::Play) {
+            rotation.wake();
+            ctx.state.write().status = Status::Playing;
+        }
+
         if rotation.exhausted(count) {
             {
                 let mut s = ctx.state.write();
@@ -467,27 +632,21 @@ async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_inde
                 s.current_track = None;
             }
             last_notified = None;
-            let Some(intent) = intents.recv().await else {
-                log::warn!("player command channel closed, player task exiting");
-                return;
-            };
-            let applied = apply(
-                std::slice::from_ref(&intent),
-                count,
-                rotation.index(),
+            if !park(
+                &mut intents,
+                &ctx,
                 &mut rotation,
-            );
-            if let Some(index) = applied.switch {
-                rotation.restart(index);
-                publish_index(&ctx, index);
-                session = None;
+                &mut session,
+                &mut last_notified,
+                Parked {
+                    auto: true,
+                    replay: false,
+                },
+            )
+            .await
+            {
+                return;
             }
-            if applied.reload {
-                session = None;
-            }
-            rotation.wake();
-            ctx.state.write().status = Status::Playing;
-            log::info!("playback resumed on a command or a playlist update");
             continue;
         }
 
@@ -550,6 +709,9 @@ async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_inde
                     continue;
                 }
             };
+            if token.is_cancelled() {
+                continue;
+            }
             if tracks.is_empty() {
                 log::warn!("playlist '{}' has no tracks", playlist.name);
                 miss(&ctx, &mut rotation, count);
@@ -591,6 +753,9 @@ async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_inde
                 continue;
             }
         };
+        if token.is_cancelled() {
+            continue;
+        }
 
         {
             let mut s = ctx.state.write();
@@ -624,6 +789,7 @@ async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_inde
 
         let playlist_name = playlist.name.clone();
         tokio::select! {
+            biased;
             _ = token.cancelled() => {
                 let _ = handle.await;
                 log::info!("track interrupted: {name} (playlist '{playlist_name}')");
@@ -740,7 +906,20 @@ mod tests {
         cache: Cache,
     ) -> (
         Shared,
-        mpsc::Sender<Command>,
+        mpsc::Sender<CommandEnvelope>,
+        mpsc::Receiver<pipeline::Block>,
+        SharedPlaylists,
+    ) {
+        start_with_hook(playlists, cache, Arc::new(|_| {}))
+    }
+
+    fn start_with_hook(
+        playlists: Vec<Playlist>,
+        cache: Cache,
+        on_track_change: crate::api::TrackChangeHook,
+    ) -> (
+        Shared,
+        mpsc::Sender<CommandEnvelope>,
         mpsc::Receiver<pipeline::Block>,
         SharedPlaylists,
     ) {
@@ -754,7 +933,7 @@ mod tests {
             pcm_tx,
             clock: Clock::default(),
             cache,
-            on_track_change: Arc::new(|_| {}),
+            on_track_change,
         });
         (state.0, state.1, pcm_rx, shared)
     }
@@ -832,19 +1011,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pause_survives_track_changes() {
+    async fn pause_stops_the_source_before_the_next_track() {
         let dir = TempDir::new();
         let music = dir.folder("music");
-        silent_wav(&music);
-        std::fs::copy(music.join("tone.wav"), music.join("zsecond.wav")).expect("second track");
+        std::fs::write(music.join("a.wav"), crate::audio::wav_bytes(4096)).expect("a");
+        std::fs::write(music.join("zsecond.wav"), crate::audio::wav_bytes(4096)).expect("z");
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pause_tx: Arc<Mutex<Option<mpsc::Sender<CommandEnvelope>>>> =
+            Arc::new(Mutex::new(None));
+        let sink = seen.clone();
+        let sender = pause_tx.clone();
+        let hook: crate::api::TrackChangeHook = Arc::new(move |track| {
+            sink.lock().expect("lock").push(track);
+            if let Some(tx) = sender.lock().expect("lock").as_ref() {
+                let _ = tx.try_send(CommandEnvelope::new(Command::Pause));
+            }
+        });
         let (state, cmd, _pcm_rx, _playlists) =
-            start(vec![local("music", &music)], Cache::memory());
-        wait_until(&state, |s| s.current_track.as_deref() == Some("tone")).await;
+            start_with_hook(vec![local("music", &music)], Cache::memory(), hook);
+        *pause_tx.lock().expect("lock") = Some(cmd.clone());
 
-        state.write().status = Status::Paused;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_until(&state, |s| s.status == Status::Paused).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
 
-        assert_eq!(state.read().status, Status::Paused);
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.len(), 1, "no new source starts while paused: {seen:?}");
+        assert_eq!(state.read().current_track.as_deref(), Some("a"));
+        drop(cmd);
+    }
+
+    #[tokio::test]
+    async fn play_after_stop_restarts_the_current_track() {
+        let dir = TempDir::new();
+        let music = dir.folder("music");
+        std::fs::write(music.join("a.wav"), crate::audio::wav_bytes(96_000)).expect("a");
+        std::fs::write(music.join("zsecond.wav"), crate::audio::wav_bytes(4096)).expect("z");
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let hook: crate::api::TrackChangeHook = Arc::new(move |track| {
+            sink.lock().expect("lock").push(track);
+        });
+        let (state, cmd, _pcm_rx, _playlists) =
+            start_with_hook(vec![local("music", &music)], Cache::memory(), hook);
+        wait_until(&state, |s| s.current_track.as_deref() == Some("a")).await;
+
+        cmd.send(CommandEnvelope::new(Command::Stop))
+            .await
+            .expect("stop");
+        wait_until(&state, |s| {
+            s.status == Status::Stopped && s.current_track.is_none()
+        })
+        .await;
+
+        cmd.send(CommandEnvelope::new(Command::Play))
+            .await
+            .expect("play");
+        wait_until(&state, |s| {
+            s.status == Status::Playing && s.current_track.as_deref() == Some("a")
+        })
+        .await;
+
+        let seen = seen.lock().expect("lock");
+        assert_eq!(
+            seen.len(),
+            2,
+            "the resumed track is announced again: {seen:?}"
+        );
         drop(cmd);
     }
 
@@ -861,7 +1095,7 @@ mod tests {
 
         std::fs::write(music.join("b.wav"), crate::audio::wav_bytes(48_000)).expect("wav");
         cache.refresh(&playlist).await.expect("cache refresh");
-        cmd.send(Command::Refresh(0))
+        cmd.send(CommandEnvelope::new(Command::Refresh(0)))
             .await
             .expect("refresh command");
 
@@ -884,7 +1118,9 @@ mod tests {
         wait_until(&state, |s| s.status == Status::Stopped).await;
 
         playlists.write().push(local("music", &music));
-        cmd.send(Command::Wake).await.expect("wake");
+        cmd.send(CommandEnvelope::new(Command::SourcesChanged))
+            .await
+            .expect("source update");
 
         wait_until(&state, |s| {
             s.status == Status::Playing && s.current_track.as_deref() == Some("tone")
