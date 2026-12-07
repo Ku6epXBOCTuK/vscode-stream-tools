@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 pub struct Queue {
     tracks: Vec<PathBuf>,
     pending: VecDeque<PathBuf>,
+    played: BTreeSet<PathBuf>,
     last: Option<PathBuf>,
     shuffle: bool,
 }
@@ -13,6 +14,7 @@ impl Queue {
         let mut queue = Self {
             tracks,
             pending: VecDeque::new(),
+            played: BTreeSet::new(),
             last,
             shuffle,
         };
@@ -25,6 +27,7 @@ impl Queue {
             self.refill();
         }
         let track = self.pending.pop_front()?;
+        self.played.insert(track.clone());
         self.last = Some(track.clone());
         Some(track)
     }
@@ -33,6 +36,7 @@ impl Queue {
         let before = self.tracks.len();
         self.tracks.retain(|path| path != track);
         self.pending.retain(|path| path != track);
+        self.played.remove(track);
         self.tracks.len() != before
     }
 
@@ -41,17 +45,12 @@ impl Queue {
             return;
         }
         self.shuffle = shuffle;
-        if shuffle {
-            fastrand::shuffle(self.pending.make_contiguous());
-        } else {
-            let pending: BTreeSet<&PathBuf> = self.pending.iter().collect();
-            self.pending = self
-                .tracks
-                .iter()
-                .filter(|track| pending.contains(track))
-                .cloned()
-                .collect();
-        }
+        self.reorder();
+    }
+
+    pub fn reconcile(&mut self, tracks: Vec<PathBuf>) {
+        self.tracks = tracks;
+        self.reorder();
     }
 
     pub fn len(&self) -> usize {
@@ -59,13 +58,25 @@ impl Queue {
     }
 
     fn refill(&mut self) {
-        self.pending = self.tracks.iter().cloned().collect();
+        self.played.clear();
+        self.reorder();
+    }
+
+    fn reorder(&mut self) {
+        let mut pending: Vec<PathBuf> = self
+            .tracks
+            .iter()
+            .filter(|track| !self.played.contains(*track))
+            .cloned()
+            .collect();
         if self.shuffle {
-            fastrand::shuffle(self.pending.make_contiguous());
-            if self.pending.len() > 1 && self.pending.front() == self.last.as_ref() {
-                self.pending.swap(0, 1);
+            fastrand::shuffle(pending.as_mut_slice());
+            let full_round = pending.len() == self.tracks.len();
+            if full_round && pending.len() > 1 && pending.first() == self.last.as_ref() {
+                pending.swap(0, 1);
             }
         }
+        self.pending = pending.into();
     }
 }
 
@@ -220,6 +231,60 @@ mod tests {
             played,
             vec![track("a"), track("b"), track("c"), track("a"), track("b")]
         );
+    }
+
+    #[test]
+    fn a_reconciled_queue_continues_with_the_next_listed_track() {
+        let mut queue = Queue::new(vec![track("a"), track("b"), track("c")], false, None);
+        assert_eq!(queue.next(), Some(track("a")));
+
+        queue.reconcile(vec![track("a"), track("b"), track("c"), track("d")]);
+
+        assert_eq!(queue.next(), Some(track("b")));
+        assert_eq!(queue.next(), Some(track("c")));
+        assert_eq!(queue.next(), Some(track("d")));
+        assert_eq!(queue.next(), Some(track("a")));
+    }
+
+    #[test]
+    fn a_reconciled_queue_skips_the_removed_current_track() {
+        let mut queue = Queue::new(vec![track("a"), track("b"), track("c")], false, None);
+        assert_eq!(queue.next(), Some(track("a")));
+
+        queue.reconcile(vec![track("b"), track("c")]);
+
+        assert_eq!(queue.next(), Some(track("b")));
+    }
+
+    #[test]
+    fn a_track_played_before_the_reconciliation_waits_for_the_next_round() {
+        let mut queue = Queue::new(vec![track("a"), track("b")], false, None);
+        assert_eq!(queue.next(), Some(track("a")));
+
+        queue.reconcile(vec![track("a"), track("b"), track("c")]);
+
+        assert_eq!(queue.next(), Some(track("b")));
+        assert_eq!(queue.next(), Some(track("c")));
+        assert_eq!(queue.next(), Some(track("a")));
+    }
+
+    #[test]
+    fn a_shuffled_reconciliation_keeps_each_remaining_track_once() {
+        let tracks = vec![track("a"), track("b"), track("c")];
+        let mut queue = Queue::new(tracks.clone(), true, None);
+        let played = queue.next().expect("first track");
+
+        queue.reconcile(vec![track("a"), track("b"), track("c"), track("d")]);
+
+        let mut rest: Vec<PathBuf> = (0..3).map(|_| queue.next().expect("track")).collect();
+        rest.sort();
+        let mut expected = tracks
+            .into_iter()
+            .chain(std::iter::once(track("d")))
+            .filter(|path| path != &played)
+            .collect::<Vec<PathBuf>>();
+        expected.sort();
+        assert_eq!(rest, expected);
     }
 
     #[test]

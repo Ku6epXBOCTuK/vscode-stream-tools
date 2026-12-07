@@ -403,6 +403,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_refresh_keeps_the_cached_tracks() {
+        let dir = TempDir::new();
+        let folder = dir.folder("music", &["a.mp3", "b.flac"]);
+        let cache = Cache::open(dir.path().join("playlist-cache.json"));
+        let playlist = local(&folder);
+        cache.queue(&playlist).await.expect("first queue");
+
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+
+        assert!(cache.refresh(&playlist).await.is_err());
+        assert_eq!(
+            cache.queue(&playlist).await.expect("cached tracks").len(),
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn forget_removes_a_track_from_memory_and_the_cache_file() {
         let dir = TempDir::new();
         let folder = dir.folder("music", &["a.mp3", "b.flac"]);

@@ -42,6 +42,7 @@ pub enum Command {
     NextTrack,
     ToggleShuffle,
     SwitchTo(usize),
+    Refresh(usize),
     Wake,
 }
 
@@ -53,6 +54,7 @@ impl Command {
             Command::NextTrack => "next track".to_string(),
             Command::ToggleShuffle => "shuffle".to_string(),
             Command::SwitchTo(index) => format!("playlist {index}"),
+            Command::Refresh(index) => format!("refresh of playlist {index}"),
             Command::Wake => "playback wake".to_string(),
         }
     }
@@ -66,6 +68,7 @@ enum Intent {
     PrevPlaylist,
     SkipTrack,
     SwitchTo(usize),
+    Refresh(usize),
     Wake,
 }
 
@@ -118,6 +121,13 @@ impl Session {
     fn matches(&self, playlist: &Playlist) -> bool {
         self.playlist.kind == playlist.kind && self.playlist.path == playlist.path
     }
+
+    async fn reload(&mut self, cache: &Cache) {
+        match cache.queue(&self.playlist).await {
+            Ok(tracks) => self.queue.reconcile(tracks),
+            Err(e) => log::error!("cannot reload playlist '{}': {e}", self.playlist.name),
+        }
+    }
 }
 
 struct Opened {
@@ -138,28 +148,38 @@ fn drain(intents: &mut mpsc::UnboundedReceiver<Intent>) -> (Vec<Intent>, bool) {
     }
 }
 
-fn apply(
-    intents: &[Intent],
-    count: usize,
-    pl_idx: usize,
-    rotation: &mut Rotation,
-    switch: &mut Option<usize>,
-) {
+#[derive(Default)]
+struct Applied {
+    switch: Option<usize>,
+    reload: bool,
+}
+
+fn apply(intents: &[Intent], count: usize, pl_idx: usize, rotation: &mut Rotation) -> Applied {
+    let mut applied = Applied::default();
     if count == 0 {
-        return;
+        return applied;
     }
     for &intent in intents {
         match intent {
-            Intent::NextPlaylist => *switch = Some((switch.unwrap_or(pl_idx) + 1) % count),
-            Intent::PrevPlaylist => *switch = Some((switch.unwrap_or(pl_idx) + count - 1) % count),
-            Intent::SwitchTo(index) if index < count => *switch = Some(index),
+            Intent::NextPlaylist => {
+                applied.switch = Some((applied.switch.unwrap_or(pl_idx) + 1) % count)
+            }
+            Intent::PrevPlaylist => {
+                applied.switch = Some((applied.switch.unwrap_or(pl_idx) + count - 1) % count)
+            }
+            Intent::SwitchTo(index) if index < count => applied.switch = Some(index),
             Intent::SwitchTo(index) => {
                 log::error!("ignoring a switch to playlist index {index}: only {count} configured");
+            }
+            Intent::Refresh(index) if index == pl_idx => applied.reload = true,
+            Intent::Refresh(index) => {
+                log::debug!("ignoring a refresh of playlist index {index}: index {pl_idx} is live");
             }
             Intent::Wake => rotation.wake(),
             Intent::SkipTrack => {}
         }
     }
+    applied
 }
 
 fn cancel_current(slot: &Mutex<CancellationToken>) {
@@ -389,6 +409,13 @@ async fn supervise(
                 clock.cut();
                 cancel_current(&cancel_slot);
             }
+            Command::Refresh(index) => {
+                log::info!(
+                    "command {}: the rescanned list applies from the next track",
+                    cmd.label()
+                );
+                let _ = intents.send(Intent::Refresh(index));
+            }
         }
     }
 
@@ -422,9 +449,8 @@ async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_inde
         rotation.set_index(ctx.state.read().playlist_index);
         rotation.clamp(count);
 
-        let mut switch = None;
-        apply(&batch, count, rotation.index(), &mut rotation, &mut switch);
-        if let Some(index) = switch {
+        let applied = apply(&batch, count, rotation.index(), &mut rotation);
+        if let Some(index) = applied.switch {
             log::info!("switching to playlist index {index}");
             rotation.restart(index);
             publish_index(&ctx, index);
@@ -445,17 +471,18 @@ async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_inde
                 log::warn!("player command channel closed, player task exiting");
                 return;
             };
-            let mut switch = None;
-            apply(
+            let applied = apply(
                 std::slice::from_ref(&intent),
                 count,
                 rotation.index(),
                 &mut rotation,
-                &mut switch,
             );
-            if let Some(index) = switch {
+            if let Some(index) = applied.switch {
                 rotation.restart(index);
                 publish_index(&ctx, index);
+                session = None;
+            }
+            if applied.reload {
                 session = None;
             }
             rotation.wake();
@@ -502,6 +529,16 @@ async fn play(mut intents: mpsc::UnboundedReceiver<Intent>, ctx: Ctx, start_inde
                 }
             }
             continue;
+        }
+
+        if applied.reload {
+            match session.as_mut().filter(|session| session.matches(playlist)) {
+                Some(session) => session.reload(&ctx.cache).await,
+                None => log::debug!(
+                    "playlist '{}' is rescanned with its next load",
+                    playlist.name
+                ),
+            }
         }
 
         if session.as_ref().is_none_or(|s| !s.matches(playlist)) {
@@ -695,23 +732,7 @@ mod tests {
     }
 
     fn silent_wav(folder: &Path) {
-        let frames = 4096u32;
-        let data_len = frames * 2;
-        let mut bytes = Vec::with_capacity(44 + data_len as usize);
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt ");
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&48000u32.to_le_bytes());
-        bytes.extend_from_slice(&(48000u32 * 2).to_le_bytes());
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(&16u16.to_le_bytes());
-        bytes.extend_from_slice(b"data");
-        bytes.extend_from_slice(&data_len.to_le_bytes());
-        bytes.resize(44 + data_len as usize, 0);
-        std::fs::write(folder.join("tone.wav"), bytes).expect("wav file");
+        std::fs::write(folder.join("tone.wav"), crate::audio::wav_bytes(4096)).expect("wav file");
     }
 
     fn start(
@@ -738,16 +759,29 @@ mod tests {
         (state.0, state.1, pcm_rx, shared)
     }
 
+    fn play_in_realtime(mut rx: mpsc::Receiver<pipeline::Block>) {
+        tokio::spawn(async move {
+            while rx.recv().await.is_some() {
+                tokio::time::sleep(pipeline::block_duration()).await;
+            }
+        });
+    }
+
     async fn wait_until(state: &Shared, want: impl Fn(&PlayerState) -> bool) {
         let started = tokio::time::Instant::now();
         loop {
             if want(&state.read()) {
                 return;
             }
+            let state = state.read();
             assert!(
                 started.elapsed() < Duration::from_secs(3),
-                "the player did not reach the expected state"
+                "the player did not reach the expected state: {:?}, {:?}, playlist {}",
+                state.status,
+                state.current_track,
+                state.playlist_index
             );
+            drop(state);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -811,6 +845,30 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         assert_eq!(state.read().status, Status::Paused);
+        drop(cmd);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_keeps_the_current_track_and_applies_after_it() {
+        let dir = TempDir::new();
+        let music = dir.folder("music");
+        std::fs::write(music.join("a.wav"), crate::audio::wav_bytes(96_000)).expect("wav");
+        let playlist = local("music", &music);
+        let cache = Cache::memory();
+        let (state, cmd, pcm_rx, _playlists) = start(vec![playlist.clone()], cache.clone());
+        play_in_realtime(pcm_rx);
+        wait_until(&state, |s| s.current_track.as_deref() == Some("a")).await;
+
+        std::fs::write(music.join("b.wav"), crate::audio::wav_bytes(48_000)).expect("wav");
+        cache.refresh(&playlist).await.expect("cache refresh");
+        cmd.send(Command::Refresh(0))
+            .await
+            .expect("refresh command");
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(state.read().current_track.as_deref(), Some("a"));
+
+        wait_until(&state, |s| s.current_track.as_deref() == Some("b")).await;
         drop(cmd);
     }
 

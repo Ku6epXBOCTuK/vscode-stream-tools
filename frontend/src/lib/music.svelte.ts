@@ -3,12 +3,17 @@ import type { NowPlaying, Playlist, PlaylistKind } from "./types";
 
 export const POLL_MS = 2_000;
 
+export type MusicNotice = {
+	tone: "success" | "danger";
+	text: string;
+};
+
 export class MusicPlayer {
 	nowPlaying = $state<NowPlaying | null>(null);
 	playlists = $state<Playlist[]>([]);
 	current = $state(0);
 	expanded = $state(false);
-	error = $state("");
+	notice = $state<MusicNotice | null>(null);
 
 	#api: Api;
 	#timer: ReturnType<typeof setInterval> | null = null;
@@ -63,9 +68,9 @@ export class MusicPlayer {
 			const page = await this.#api.playlists();
 			this.playlists = page.playlists;
 			this.current = page.current;
-			this.error = "";
+			this.notice = null;
 		} catch (error) {
-			this.error = (error as Error).message;
+			this.#fail(error);
 		}
 	}
 
@@ -92,10 +97,10 @@ export class MusicPlayer {
 	async control(action: string): Promise<void> {
 		try {
 			await this.#api.control(action);
-			this.error = "";
+			this.notice = null;
 			await this.refresh();
 		} catch (error) {
-			this.error = (error as Error).message;
+			this.#fail(error);
 		}
 	}
 
@@ -106,9 +111,9 @@ export class MusicPlayer {
 		}
 		try {
 			await this.#api.volume(clamped);
-			this.error = "";
+			this.notice = null;
 		} catch (error) {
-			this.error = (error as Error).message;
+			this.#fail(error);
 			await this.refresh();
 		}
 	}
@@ -135,16 +140,32 @@ export class MusicPlayer {
 		return this.#playlistAction(() => this.#api.removePlaylist(index));
 	}
 
+	async refreshPlaylist(index: number): Promise<void> {
+		try {
+			const result = await this.#api.refreshPlaylist(index);
+			this.notice = {
+				tone: "success",
+				text: `Playlist refreshed: ${result.tracks} tracks`,
+			};
+		} catch (error) {
+			this.#fail(error);
+		}
+	}
+
 	async #playlistAction(action: () => Promise<unknown>): Promise<boolean> {
 		try {
 			await action();
-			this.error = "";
+			this.notice = null;
 			await this.loadPlaylists();
 			await this.refresh();
 			return true;
 		} catch (error) {
-			this.error = (error as Error).message;
+			this.#fail(error);
 			return false;
 		}
+	}
+
+	#fail(error: unknown): void {
+		this.notice = { tone: "danger", text: (error as Error).message };
 	}
 }

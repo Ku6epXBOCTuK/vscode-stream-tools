@@ -5,6 +5,7 @@ import type {
 	NowPlaying,
 	Playlist,
 	PlaylistsPage,
+	RefreshResult,
 	State,
 } from "./types";
 
@@ -89,6 +90,10 @@ export function createApi(
 		removePlaylist: (index: number) =>
 			request<unknown>(fetcher, `/music/playlists/${index}`, {
 				method: "DELETE",
+			}),
+		refreshPlaylist: (index: number) =>
+			request<RefreshResult>(fetcher, `/music/playlists/${index}/refresh`, {
+				method: "POST",
 			}),
 	};
 }

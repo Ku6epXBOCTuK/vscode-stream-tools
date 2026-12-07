@@ -45,6 +45,53 @@ describe("music player", () => {
 		]);
 	});
 
+	it("reports the refreshed track count", async () => {
+		const calls: { path: string; init?: RequestInit }[] = [];
+		const responses: Record<string, unknown> = {
+			"/music/playlists/1/refresh": { tracks: 12 },
+		};
+		const fetcher: Fetcher = vi.fn(
+			async (path: string, init?: RequestInit) => {
+				calls.push({ path, init });
+				return {
+					ok: true,
+					status: 200,
+					json: async () => responses[path] ?? {},
+				} as Response;
+			},
+		);
+		const music = new MusicPlayer(createApi(fetcher));
+
+		await music.refreshPlaylist(1);
+
+		expect(calls.map((call) => [call.path, call.init?.method])).toEqual([
+			["/music/playlists/1/refresh", "POST"],
+		]);
+		expect(music.notice).toEqual({
+			tone: "success",
+			text: "Playlist refreshed: 12 tracks",
+		});
+	});
+
+	it("shows a failed refresh as a danger notice", async () => {
+		const fetcher: Fetcher = vi.fn(
+			async () =>
+				({
+					ok: false,
+					status: 400,
+					json: async () => ({ error: "cannot scan 'C:/gone': missing" }),
+				}) as Response,
+		);
+		const music = new MusicPlayer(createApi(fetcher));
+
+		await music.refreshPlaylist(0);
+
+		expect(music.notice).toEqual({
+			tone: "danger",
+			text: "cannot scan 'C:/gone': missing",
+		});
+	});
+
 	it("sends the control action and clamps the volume", async () => {
 		const calls: { path: string; init?: RequestInit }[] = [];
 		const music = new MusicPlayer(createApi(fetcher(calls)));

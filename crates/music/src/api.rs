@@ -5,7 +5,7 @@ use std::sync::nonpoison::RwLock;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -19,6 +19,15 @@ use crate::streamer;
 
 pub type ChangeHook = Arc<dyn Fn(MusicConfig) + Send + Sync>;
 pub type TrackChangeHook = Arc<dyn Fn(String) + Send + Sync>;
+
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let ApiError(status, message) = self;
+        (status, Json(serde_json::json!({ "error": message }))).into_response()
+    }
+}
 
 pub struct MusicState {
     audio: Arc<streamer::SharedAudio>,
@@ -130,6 +139,10 @@ pub fn router(state: Arc<MusicState>) -> Router {
         .route(
             "/music/playlists/{index}",
             patch(update_playlist_handler).delete(delete_playlist_handler),
+        )
+        .route(
+            "/music/playlists/{index}/refresh",
+            post(refresh_playlist_handler),
         )
         .route("/music/stream", get(stream_handler))
         .with_state(state)
@@ -343,6 +356,50 @@ async fn add_playlist_handler(
     StatusCode::OK
 }
 
+async fn refresh_playlist_handler(
+    State(state): State<Arc<MusicState>>,
+    Path(index): Path<usize>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let playlist = {
+        let playlists = state.playlists.read();
+        playlists.get(index).cloned().ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("playlist index {index} does not exist"),
+            )
+        })?
+    };
+    if playlist.kind != KIND_LOCAL_FOLDER {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("'{}' is not a local folder playlist", playlist.name),
+        ));
+    }
+
+    let tracks = state.cache.refresh(&playlist).await.map_err(|e| {
+        log::warn!("refresh of playlist index {index} failed: {e}");
+        ApiError(StatusCode::BAD_REQUEST, e)
+    })?;
+
+    state
+        .cmd_tx
+        .try_send(player::Command::Refresh(index))
+        .map_err(|e| {
+            log::error!("failed to queue the refresh of playlist index {index}: {e}");
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the player did not accept the refresh".to_string(),
+            )
+        })?;
+
+    log::info!(
+        "refreshed playlist index {index} ('{}'): {} tracks",
+        playlist.name,
+        tracks.len()
+    );
+    Ok(Json(serde_json::json!({ "tracks": tracks.len() })))
+}
+
 #[derive(Deserialize)]
 struct UpdatePlaylistRequest {
     name: Option<String>,
@@ -468,16 +525,41 @@ mod tests {
     use tower::ServiceExt;
 
     fn start(config: MusicConfig) -> (Music, Arc<Mutex<Vec<MusicConfig>>>) {
+        start_with(config, crate::playlist::Cache::memory())
+    }
+
+    fn start_with(
+        config: MusicConfig,
+        cache: crate::playlist::Cache,
+    ) -> (Music, Arc<Mutex<Vec<MusicConfig>>>) {
         let saved = Arc::new(Mutex::new(Vec::new()));
         let sink = saved.clone();
         let music = Music::start(
             config,
-            crate::playlist::Cache::memory(),
+            cache,
             Arc::new(move |config| sink.lock().push(config)),
             Arc::new(|_| {}),
         )
         .expect("music must start");
         (music, saved)
+    }
+
+    async fn body_json(response: Response) -> serde_json::Value {
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        serde_json::from_slice(&body).expect("json")
+    }
+
+    fn refresh_request(index: usize) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/music/playlists/{index}/refresh"))
+            .body(Body::empty())
+            .expect("request")
     }
 
     fn json_request(method: &str, uri: &str, body: &str) -> axum::http::Request<Body> {
@@ -510,13 +592,7 @@ mod tests {
             )
             .await
             .expect("response");
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("body")
-            .to_bytes();
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let value = body_json(response).await;
         assert!((value["volume"].as_f64().expect("volume") - 0.35).abs() < 1e-6);
 
         let saved = saved.lock();
@@ -623,5 +699,77 @@ mod tests {
         assert_eq!(tracks.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refreshing_a_local_playlist_reports_the_track_count() {
+        let dir = std::env::temp_dir().join(format!("stream-tools-api-{}", fastrand::u64(..)));
+        let folder = dir.join("music");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join("a.wav"), crate::audio::wav_bytes(4096)).expect("audio file");
+        let cache_path = dir.join("playlist-cache.json");
+        let config = MusicConfig {
+            playlists: vec![Playlist {
+                name: "lib".to_string(),
+                kind: KIND_LOCAL_FOLDER.to_string(),
+                path: folder.display().to_string(),
+            }],
+            ..MusicConfig::default()
+        };
+        let (music, _saved) = start_with(config, crate::playlist::Cache::open(cache_path.clone()));
+        let router = router(music.state());
+
+        let response = router
+            .clone()
+            .oneshot(refresh_request(0))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["tracks"], 1);
+
+        std::fs::write(folder.join("b.wav"), crate::audio::wav_bytes(4096)).expect("audio file");
+        let response = router.oneshot(refresh_request(0)).await.expect("response");
+        assert_eq!(body_json(response).await["tracks"], 2);
+        let text = std::fs::read_to_string(&cache_path).expect("cache file");
+        assert!(text.contains("b.wav"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refreshing_a_radio_playlist_is_rejected() {
+        let config = MusicConfig {
+            playlists: vec![Playlist {
+                name: "radio".to_string(),
+                kind: KIND_NETWORK_RADIO.to_string(),
+                path: "http://example.com/stream".to_string(),
+            }],
+            ..MusicConfig::default()
+        };
+        let (music, _saved) = start(config);
+
+        let response = router(music.state())
+            .oneshot(refresh_request(0))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = body_json(response).await["error"]
+            .as_str()
+            .expect("error text")
+            .to_string();
+        assert!(error.contains("local folder playlist"));
+    }
+
+    #[tokio::test]
+    async fn refreshing_an_unknown_playlist_is_rejected() {
+        let (music, _saved) = start(MusicConfig::default());
+
+        let response = router(music.state())
+            .oneshot(refresh_request(7))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

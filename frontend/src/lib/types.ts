@@ -111,3 +111,7 @@ export type PlaylistsPage = {
 	current: number;
 	playlists: Playlist[];
 };
+
+export type RefreshResult = {
+	tracks: number;
+};

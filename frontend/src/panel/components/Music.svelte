@@ -9,6 +9,7 @@
 	import IconPencil from "~icons/lucide/pencil";
 	import IconPlus from "~icons/lucide/plus";
 	import IconRadio from "~icons/lucide/radio";
+	import IconRotateCw from "~icons/lucide/rotate-cw";
 	import IconShuffle from "~icons/lucide/shuffle";
 	import IconTrash2 from "~icons/lucide/trash-2";
 	import IconVolume2 from "~icons/lucide/volume-2";
@@ -118,6 +119,15 @@
 							<IconFolderOpen />
 						{/if}
 					</IconButton>
+					{#if playlist.type === "local_folder"}
+						<IconButton
+							size="sm"
+							label={`Refresh ${playlist.name}`}
+							onclick={() => void music.refreshPlaylist(index)}
+						>
+							<IconRotateCw />
+						</IconButton>
+					{/if}
 					<IconButton
 						size="sm"
 						variant="danger"
@@ -156,9 +166,9 @@
 			<TextInput bind:value={path} size="sm" placeholder="C:/Music or https://..." />
 		</form>
 
-		{#if music.error}
-			<Notice tone="danger" variant="box" class="music-error">
-				{music.error}
+		{#if music.notice}
+			<Notice tone={music.notice.tone} variant="box" role="status" class="music-notice">
+				{music.notice.text}
 			</Notice>
 		{/if}
 	</section>
