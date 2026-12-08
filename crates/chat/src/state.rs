@@ -21,9 +21,10 @@ use crate::sound::Sound;
 
 pub type ChangeHook = Arc<dyn Fn(ChatConfig) + Send + Sync>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Link {
+    #[default]
     Offline,
     Connecting,
     Connected,
@@ -39,6 +40,42 @@ impl Link {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HelixHealth {
+    #[default]
+    Ok,
+    Failed,
+}
+
+impl HelixHealth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HelixHealth::Ok => "ok",
+            HelixHealth::Failed => "failed",
+        }
+    }
+
+    fn link(self) -> Link {
+        match self {
+            HelixHealth::Ok => Link::Connected,
+            HelixHealth::Failed => Link::Offline,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Health {
+    pub eventsub: Link,
+    pub helix: HelixHealth,
+}
+
+impl Health {
+    pub fn chat(self) -> Link {
+        self.eventsub.min(self.helix.link())
+    }
+}
+
 #[derive(Default)]
 pub struct Activity {
     pub last_event: Option<Instant>,
@@ -49,7 +86,7 @@ pub struct Activity {
 pub struct ChatState {
     pub store: Store,
     pub config: RwLock<ChatConfig>,
-    pub eventsub: RwLock<Link>,
+    pub health: RwLock<Health>,
     pub token: RwLock<Option<UserToken>>,
     pub pending_login: Mutex<Vec<UserTokenBuilder>>,
     pub refresh_lock: Mutex<()>,
@@ -111,6 +148,22 @@ impl ChatState {
         self.started.elapsed().as_secs()
     }
 
+    pub async fn set_eventsub(&self, link: Link, reason: &str) {
+        let mut health = self.health.write().await;
+        if health.eventsub != link {
+            log::info!("eventsub status: {} ({reason})", link.as_str());
+            health.eventsub = link;
+        }
+    }
+
+    pub async fn set_helix(&self, value: HelixHealth, reason: &str) {
+        let mut health = self.health.write().await;
+        if health.helix != value {
+            log::info!("helix status: {} ({reason})", value.as_str());
+            health.helix = value;
+        }
+    }
+
     pub async fn persist_async(&self) {
         let config = self.config.read().await.clone();
         (self.on_change)(config);
@@ -136,7 +189,7 @@ impl Chat {
         let state = Arc::new(ChatState {
             store: Store::new(),
             config: RwLock::new(config),
-            eventsub: RwLock::new(Link::Offline),
+            health: RwLock::new(Health::default()),
             token: RwLock::new(None),
             pending_login: Mutex::new(Vec::new()),
             refresh_lock: Mutex::new(()),
@@ -193,34 +246,63 @@ pub fn router(state: Arc<ChatState>) -> Router {
 }
 
 #[cfg(test)]
+pub(crate) fn test_state() -> Arc<ChatState> {
+    let http = reqwest::Client::new();
+    let sound = Sound::new(&crate::config::Sound::default());
+    Arc::new(ChatState {
+        store: Store::new(),
+        config: RwLock::new(ChatConfig::default()),
+        health: RwLock::new(Health::default()),
+        token: RwLock::new(None),
+        pending_login: Mutex::new(Vec::new()),
+        refresh_lock: Mutex::new(()),
+        helix: HelixClient::with_client(http.clone()),
+        badges: RwLock::new(api::BadgeCache::default()),
+        http,
+        shutdown: CancellationToken::new(),
+        started: Instant::now(),
+        activity: StdMutex::new(Activity::default()),
+        reconnect: Notify::new(),
+        sound,
+        dispatcher: Dispatcher::new(&Default::default(), Arc::new(|| None)),
+        port: 45890,
+        on_change: Arc::new(|_| {}),
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    fn test_state() -> Arc<ChatState> {
-        let http = reqwest::Client::new();
-        let sound = Sound::new(&crate::config::Sound::default());
-        Arc::new(ChatState {
-            store: Store::new(),
-            config: RwLock::new(ChatConfig::default()),
-            eventsub: RwLock::new(Link::Offline),
-            token: RwLock::new(None),
-            pending_login: Mutex::new(Vec::new()),
-            refresh_lock: Mutex::new(()),
-            helix: HelixClient::with_client(http.clone()),
-            badges: RwLock::new(api::BadgeCache::default()),
-            http,
-            shutdown: CancellationToken::new(),
-            started: Instant::now(),
-            activity: StdMutex::new(Activity::default()),
-            reconnect: Notify::new(),
-            sound,
-            dispatcher: Dispatcher::new(&Default::default(), Arc::new(|| None)),
-            port: 45890,
-            on_change: Arc::new(|_| {}),
-        })
+    #[test]
+    fn the_chat_link_is_the_weaker_of_both_transports() {
+        assert_eq!(
+            Health {
+                eventsub: Link::Connected,
+                helix: HelixHealth::Ok,
+            }
+            .chat(),
+            Link::Connected
+        );
+        assert_eq!(
+            Health {
+                eventsub: Link::Connected,
+                helix: HelixHealth::Failed,
+            }
+            .chat(),
+            Link::Offline
+        );
+        assert_eq!(
+            Health {
+                eventsub: Link::Connecting,
+                helix: HelixHealth::Ok,
+            }
+            .chat(),
+            Link::Connecting
+        );
     }
 
     async fn status(app: Router, uri: &str) -> StatusCode {

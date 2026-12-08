@@ -21,7 +21,7 @@ use crate::chat::{self, ChatMessage, User};
 use crate::config::Widget;
 use crate::eventsub::ResolveError;
 use crate::twitch::{self, TwitchError};
-use crate::{ChatState, Link};
+use crate::{ChatState, HelixHealth, Link};
 
 type ApiResult<T> = Result<T, (StatusCode, Json<Value>)>;
 
@@ -144,29 +144,52 @@ pub struct ReadCursor {
 }
 
 #[derive(Serialize)]
-pub struct Info {
+pub struct ChatStatus {
     pub channel: String,
+    pub eventsub: Link,
+    pub helix: HelixHealth,
+    pub status: Link,
+    pub last_seq: u64,
+    pub last_event_seconds: Option<u64>,
+    pub reconnects: u64,
+}
+
+impl ChatStatus {
+    async fn read(state: &ChatState, config: &crate::config::ChatConfig) -> Self {
+        let health = *state.health.read().await;
+        Self {
+            channel: config.channel.clone(),
+            eventsub: health.eventsub,
+            helix: health.helix,
+            status: health.chat(),
+            last_seq: state.store.last_seq(),
+            last_event_seconds: state.since_event(),
+            reconnects: state.reconnects(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct Info {
+    #[serde(flatten)]
+    pub status: ChatStatus,
     pub port: u16,
     pub authenticated: bool,
     pub login: String,
     pub widget: Widget,
-    pub eventsub: Link,
     pub messages: u64,
-    pub reconnects: u64,
 }
 
 impl Info {
     async fn from_config(state: &ChatState, config: &crate::config::ChatConfig) -> Self {
         let token = state.token.read().await;
         Self {
-            channel: config.channel.clone(),
+            status: ChatStatus::read(state, config).await,
             port: state.port,
             authenticated: token.as_ref().is_some_and(|token| !token.is_elapsed()),
             login: config.tokens.login.clone(),
             widget: config.widget.clone(),
-            eventsub: *state.eventsub.read().await,
             messages: state.store.last_seq(),
-            reconnects: state.reconnects(),
         }
     }
 }
@@ -520,13 +543,10 @@ pub async fn events(
     State(state): State<Arc<ChatState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let mut receiver = state.store.subscribe();
-    let status = json!({
-        "channel": state.config.read().await.channel,
-        "eventsub": *state.eventsub.read().await,
-        "last_seq": state.store.last_seq(),
-        "last_event_seconds": state.since_event(),
-        "reconnects": state.reconnects(),
-    });
+    let status = {
+        let config = state.config.read().await;
+        ChatStatus::read(&state, &config).await
+    };
 
     let stream = async_stream::stream! {
         let first = Event::default().event("status").json_data(status);
@@ -551,12 +571,10 @@ pub async fn events(
                     Err(RecvError::Closed) => break,
                 },
                 _ = ticker.tick() => {
-                    let ping = json!({
-                        "last_seq": state.store.last_seq(),
-                        "eventsub": *state.eventsub.read().await,
-                        "last_event_seconds": state.since_event(),
-                        "reconnects": state.reconnects(),
-                    });
+                    let ping = {
+                        let config = state.config.read().await;
+                        ChatStatus::read(&state, &config).await
+                    };
                     let event = Event::default().event("ping").json_data(ping);
                     if let Ok(event) = event {
                         yield Ok(event);
@@ -578,6 +596,9 @@ pub async fn reconnect(State(state): State<Arc<ChatState>>) -> Json<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
 
     #[test]
     fn missing_scope_detects_scope_name() {
@@ -674,5 +695,25 @@ mod tests {
         assert!(is_twitch_message_id("a1b2c3d4-0000-4000-8000-000000000000"));
         assert!(!is_twitch_message_id(""));
         assert!(!is_twitch_message_id("local-2026-11-04T08:19:31.011Z"));
+    }
+
+    #[tokio::test]
+    async fn state_reports_both_transports_and_the_chat_link() {
+        let state = crate::state::test_state();
+        state.set_eventsub(Link::Connected, "test").await;
+        state.set_helix(HelixHealth::Failed, "test").await;
+
+        let response = crate::router(state)
+            .oneshot(Request::get("/chat/state").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(value["eventsub"], "connected");
+        assert_eq!(value["helix"], "failed");
+        assert_eq!(value["status"], "offline");
     }
 }

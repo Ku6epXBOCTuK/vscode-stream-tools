@@ -13,4 +13,4 @@ mod twitch;
 
 pub use command::NowPlayingSource;
 pub use config::{ChatConfig, Commands, Tokens, TrackCommand, Widget};
-pub use state::{ChangeHook, Chat, ChatState, Link, router};
+pub use state::{ChangeHook, Chat, ChatState, Health, HelixHealth, Link, router};

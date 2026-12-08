@@ -9,6 +9,7 @@ use twitch_api::helix::{
 use twitch_oauth2::{TwitchToken, UserToken};
 
 use crate::ChatState;
+use crate::HelixHealth;
 use crate::auth;
 
 #[derive(Clone, Debug)]
@@ -51,33 +52,38 @@ where
     let token = token(state).await?;
     let path = <R as HelixRequest>::PATH;
 
-    let result = with_retry(
-        "GET",
-        path,
-        || state.helix.req_get(request.clone(), &token),
-        is_transport,
-        describe,
-    )
+    let result: Result<R::Response, TwitchError> = async {
+        let result = with_retry(
+            "GET",
+            path,
+            || state.helix.req_get(request.clone(), &token),
+            is_transport,
+            describe,
+        )
+        .await;
+
+        match result {
+            Ok(response) => Ok(response.data),
+            Err(err) if rejected(&err) => {
+                log::warn!("Twitch rejected the token, refreshing: {err}");
+                let token = refresh(state).await?;
+                with_retry(
+                    "GET",
+                    path,
+                    || state.helix.req_get(request.clone(), &token),
+                    is_transport,
+                    describe,
+                )
+                .await
+                .map(|response| response.data)
+                .map_err(|err| classify(err, "GET", path))
+            }
+            Err(err) => Err(classify(err, "GET", path)),
+        }
+    }
     .await;
 
-    match result {
-        Ok(response) => Ok(response.data),
-        Err(err) if rejected(&err) => {
-            log::warn!("Twitch rejected the token, refreshing: {err}");
-            let token = refresh(state).await?;
-            with_retry(
-                "GET",
-                path,
-                || state.helix.req_get(request.clone(), &token),
-                is_transport,
-                describe,
-            )
-            .await
-            .map(|response| response.data)
-            .map_err(|err| classify(err, "GET", path))
-        }
-        Err(err) => Err(classify(err, "GET", path)),
-    }
+    observe(state, result).await
 }
 
 pub async fn post<R>(
@@ -92,33 +98,38 @@ where
     let token = token(state).await?;
     let path = <R as HelixRequest>::PATH;
 
-    let result = with_retry(
-        "POST",
-        path,
-        || state.helix.req_post(request.clone(), body.clone(), &token),
-        can_replay_post,
-        describe,
-    )
+    let result: Result<R::Response, TwitchError> = async {
+        let result = with_retry(
+            "POST",
+            path,
+            || state.helix.req_post(request.clone(), body.clone(), &token),
+            can_replay_post,
+            describe,
+        )
+        .await;
+
+        match result {
+            Ok(response) => Ok(response.data),
+            Err(err) if rejected(&err) => {
+                log::warn!("Twitch rejected the token, refreshing: {err}");
+                let token = refresh(state).await?;
+                with_retry(
+                    "POST",
+                    path,
+                    || state.helix.req_post(request.clone(), body.clone(), &token),
+                    can_replay_post,
+                    describe,
+                )
+                .await
+                .map(|response| response.data)
+                .map_err(|err| classify(err, "POST", path))
+            }
+            Err(err) => Err(classify(err, "POST", path)),
+        }
+    }
     .await;
 
-    match result {
-        Ok(response) => Ok(response.data),
-        Err(err) if rejected(&err) => {
-            log::warn!("Twitch rejected the token, refreshing: {err}");
-            let token = refresh(state).await?;
-            with_retry(
-                "POST",
-                path,
-                || state.helix.req_post(request.clone(), body.clone(), &token),
-                can_replay_post,
-                describe,
-            )
-            .await
-            .map(|response| response.data)
-            .map_err(|err| classify(err, "POST", path))
-        }
-        Err(err) => Err(classify(err, "POST", path)),
-    }
+    observe(state, result).await
 }
 
 pub async fn delete<R>(state: &Arc<ChatState>, request: R) -> Result<R::Response, TwitchError>
@@ -127,20 +138,51 @@ where
 {
     let token = token(state).await?;
 
-    match state.helix.req_delete(request.clone(), &token).await {
-        Ok(response) => Ok(response.data),
-        Err(err) if rejected(&err) => {
-            log::warn!("Twitch rejected the token, refreshing: {err}");
-            let token = refresh(state).await?;
-            state
-                .helix
-                .req_delete(request, &token)
-                .await
-                .map(|response| response.data)
-                .map_err(|err| classify(err, "DELETE", <R as HelixRequest>::PATH))
+    let path = <R as HelixRequest>::PATH;
+    let result: Result<R::Response, TwitchError> = async {
+        match state.helix.req_delete(request.clone(), &token).await {
+            Ok(response) => Ok(response.data),
+            Err(err) if rejected(&err) => {
+                log::warn!("Twitch rejected the token, refreshing: {err}");
+                let token = refresh(state).await?;
+                state
+                    .helix
+                    .req_delete(request, &token)
+                    .await
+                    .map(|response| response.data)
+                    .map_err(|err| classify(err, "DELETE", path))
+            }
+            Err(err) => Err(classify(err, "DELETE", path)),
         }
-        Err(err) => Err(classify(err, "DELETE", <R as HelixRequest>::PATH)),
     }
+    .await;
+
+    observe(state, result).await
+}
+
+async fn observe<T>(
+    state: &Arc<ChatState>,
+    result: Result<T, TwitchError>,
+) -> Result<T, TwitchError> {
+    match &result {
+        Ok(_) => {
+            state
+                .set_helix(HelixHealth::Ok, "a helix request succeeded")
+                .await;
+        }
+        Err(TwitchError::Status { .. }) => {
+            state
+                .set_helix(HelixHealth::Ok, "Twitch answered the request")
+                .await;
+        }
+        Err(TwitchError::Transport) => {
+            state
+                .set_helix(HelixHealth::Failed, "a helix request failed")
+                .await;
+        }
+        Err(TwitchError::SignIn) => {}
+    }
+    result
 }
 
 const TRANSPORT_ATTEMPTS: usize = 2;
@@ -248,6 +290,7 @@ async fn refresh(state: &Arc<ChatState>) -> Result<UserToken, TwitchError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Link;
 
     #[derive(Debug, PartialEq)]
     enum FakeError {
@@ -379,5 +422,58 @@ mod tests {
             error_chain(&Failure(Cause)),
             "request failed: connection reset"
         );
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_degrades_the_chat_link() {
+        let state = crate::state::test_state();
+        state.set_eventsub(Link::Connected, "test").await;
+        let result: Result<(), TwitchError> = Err(TwitchError::Transport);
+
+        assert!(observe(&state, result).await.is_err());
+        let health = state.health.read().await;
+        assert_eq!(health.helix, HelixHealth::Failed);
+        assert_eq!(health.chat(), Link::Offline);
+    }
+
+    #[tokio::test]
+    async fn a_twitch_response_restores_the_chat_link() {
+        let state = crate::state::test_state();
+        state.set_eventsub(Link::Connected, "test").await;
+        state.set_helix(HelixHealth::Failed, "test").await;
+        let result: Result<(), TwitchError> = Err(TwitchError::Status {
+            status: StatusCode::FORBIDDEN,
+            message: "no rights".into(),
+        });
+
+        let _ = observe(&state, result).await;
+        let health = state.health.read().await;
+        assert_eq!(health.helix, HelixHealth::Ok);
+        assert_eq!(health.chat(), Link::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_success_restores_the_chat_link() {
+        let state = crate::state::test_state();
+        state.set_eventsub(Link::Connected, "test").await;
+        state.set_helix(HelixHealth::Failed, "test").await;
+
+        assert!(observe(&state, Ok(())).await.is_ok());
+        let health = state.health.read().await;
+        assert_eq!(health.helix, HelixHealth::Ok);
+        assert_eq!(health.chat(), Link::Connected);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_error_leaves_the_link_alone() {
+        let state = crate::state::test_state();
+        state.set_eventsub(Link::Connected, "test").await;
+        state.set_helix(HelixHealth::Failed, "test").await;
+        let result: Result<(), TwitchError> = Err(TwitchError::SignIn);
+
+        let _ = observe(&state, result).await;
+        let health = state.health.read().await;
+        assert_eq!(health.helix, HelixHealth::Failed);
+        assert_eq!(health.chat(), Link::Offline);
     }
 }

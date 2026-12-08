@@ -40,6 +40,8 @@ function state(overrides: Partial<State> = {}): State {
 			show_badges: true,
 		},
 		eventsub: "connected",
+		helix: "ok",
+		status: "connected",
 		messages: 1,
 		...overrides,
 	};
@@ -113,6 +115,50 @@ describe("Stream", () => {
 		stream.connect();
 		sources[0].emit("status", { eventsub: "offline", last_seq: 0 });
 		expect(stream.linkState).toBe("offline");
+	});
+
+	it("shows a failed helix as an offline chat status", () => {
+		const { stream, sources } = build();
+		stream.connect();
+		sources[0].emit("status", {
+			eventsub: "connected",
+			helix: "failed",
+			status: "offline",
+			last_seq: 0,
+		});
+		expect(stream.linkState).toBe("connected");
+		expect(stream.helixState).toBe("failed");
+		expect(stream.status).toBe("offline");
+		expect(stream.connected).toBe(false);
+	});
+
+	it("keeps the server status when the local stream stalls", () => {
+		const { stream, sources } = build();
+		stream.connect();
+		sources[0].emit("status", {
+			eventsub: "connected",
+			helix: "ok",
+			status: "connected",
+			last_seq: 0,
+		});
+		expect(stream.connected).toBe(true);
+
+		sources[0].emit("error");
+		expect(stream.status).toBe("connected");
+		expect(stream.connected).toBe(false);
+	});
+
+	it("reads both transports from the state request", async () => {
+		const api = fakeApi({ current: state({ helix: "failed", status: "offline" }) }).api;
+		const stream = new Stream({
+			api,
+			history: new History({ maxMessages: 5 }),
+		});
+
+		expect(await stream.refresh()).toBe(true);
+		expect(stream.linkState).toBe("connected");
+		expect(stream.helixState).toBe("failed");
+		expect(stream.status).toBe("offline");
 	});
 
 	it("reconnects after the silence timeout", () => {

@@ -1,6 +1,6 @@
 import type { Api } from "./api";
 import type { History } from "./history.svelte";
-import type { ChatMessage, LinkState, State } from "./types";
+import type { ChatMessage, HelixState, LinkState, State } from "./types";
 
 export const POLL_MS = 10_000;
 export const WATCHDOG_MS = 5_000;
@@ -26,6 +26,9 @@ type Options = {
 export class Stream {
 	state = $state<State | null>(null);
 	linkState = $state<LinkState>("connecting");
+	helixState = $state<HelixState>("ok");
+	status = $state<LinkState>("connecting");
+	sseLive = $state(true);
 	lastEventAt = $state(0);
 	offline = $state(false);
 
@@ -49,6 +52,10 @@ export class Stream {
 
 	get authenticated(): boolean {
 		return this.state?.authenticated ?? false;
+	}
+
+	get connected(): boolean {
+		return this.sseLive && this.status === "connected";
 	}
 
 	get channel(): string {
@@ -82,9 +89,11 @@ export class Stream {
 	connect(): void {
 		this.#stream?.close();
 		this.lastEventAt = this.#now();
+		this.sseLive = false;
 		const stream = this.#source("/chat/events");
 		this.#stream = stream;
 		stream.addEventListener("open", () => {
+			this.sseLive = true;
 			this.lastEventAt = this.#now();
 			this.catchUp();
 		});
@@ -94,13 +103,15 @@ export class Stream {
 			if (!payload) {
 				return;
 			}
-			this.#setLink(payload.eventsub);
+			this.#adopt(payload);
 			this.adopt(payload.last_seq);
 		});
 		stream.addEventListener("ping", () => {
+			this.sseLive = true;
 			this.lastEventAt = this.#now();
 		});
 		stream.addEventListener("message", (event) => {
+			this.sseLive = true;
 			this.lastEventAt = this.#now();
 			const message = this.#parse(event);
 			if (message) {
@@ -108,7 +119,9 @@ export class Stream {
 			}
 		});
 		stream.addEventListener("error", () => {
-			this.linkState = "connecting";
+			if (this.#stream === stream) {
+				this.sseLive = false;
+			}
 		});
 	}
 
@@ -117,7 +130,6 @@ export class Stream {
 			return false;
 		}
 		this.lastEventAt = this.#now();
-		this.linkState = "connecting";
 		this.connect();
 		return true;
 	}
@@ -152,6 +164,8 @@ export class Stream {
 			this.state = state;
 			this.offline = false;
 			this.linkState = state.eventsub;
+			this.helixState = state.helix;
+			this.status = state.status;
 			return true;
 		} catch {
 			this.offline = true;
@@ -170,6 +184,8 @@ export class Stream {
 		this.state = state;
 		this.offline = false;
 		this.linkState = state.eventsub;
+		this.helixState = state.helix;
+		this.status = state.status;
 		if (state.channel !== this.#history.channel) {
 			this.#history.useChannel(state.channel);
 			this.catchUp();
@@ -189,14 +205,30 @@ export class Stream {
 		this.catchUp();
 	}
 
-	#setLink(value: unknown): void {
+	#adopt(payload: Record<string, unknown>): void {
+		const status = this.#link(payload.status);
+		if (status) {
+			this.status = status;
+		}
+		const eventsub = this.#link(payload.eventsub);
+		if (eventsub) {
+			this.linkState = eventsub;
+		}
+		if (payload.helix === "ok" || payload.helix === "failed") {
+			this.helixState = payload.helix;
+		}
+		this.sseLive = true;
+	}
+
+	#link(value: unknown): LinkState | null {
 		if (
 			value === "connected" ||
 			value === "offline" ||
 			value === "connecting"
 		) {
-			this.linkState = value;
+			return value;
 		}
+		return null;
 	}
 
 	#parse(event: StreamEvent): Record<string, unknown> | null {

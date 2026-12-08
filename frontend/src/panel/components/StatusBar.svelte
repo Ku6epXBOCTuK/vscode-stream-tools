@@ -1,23 +1,20 @@
 <script lang="ts">
 	import Button from "@ku6epxboctuk/ui-kit/components/Button.svelte";
 	import type { PanelChat } from "../chat.svelte";
+	import { statusView } from "../status";
 
 	let { chat }: { chat: PanelChat } = $props();
 
-	let view = $derived.by(() => {
-		if (chat.stream.offline) {
-			return { state: "bad", label: "Server is offline", retry: true };
-		}
-		if (!chat.authenticated) {
-			return { state: "bad", label: "Sign in to Twitch", retry: false };
-		}
-		const connected = chat.stream.linkState === "connected";
-		return {
-			state: connected ? "ok" : "warn",
-			label: "",
-			retry: !connected,
-		};
-	});
+	let view = $derived.by(() =>
+		statusView({
+			offline: chat.stream.offline,
+			authenticated: chat.authenticated,
+			eventsub: chat.stream.linkState,
+			helix: chat.stream.helixState,
+			sseLive: chat.stream.sseLive,
+			connected: chat.stream.connected,
+		}),
+	);
 </script>
 
 <header class="status" data-state={view.state}>

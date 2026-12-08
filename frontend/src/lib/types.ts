@@ -1,5 +1,7 @@
 export type LinkState = "connected" | "connecting" | "offline";
 
+export type HelixState = "ok" | "failed";
+
 export type Badge = {
 	name: string;
 	version: string;
@@ -86,6 +88,8 @@ export type State = {
 	login: string;
 	widget: Widget;
 	eventsub: LinkState;
+	helix: HelixState;
+	status: LinkState;
 	messages: number;
 };
 

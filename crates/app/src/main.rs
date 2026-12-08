@@ -312,7 +312,7 @@ fn cli_port(args: &[String]) -> Result<Option<u16>, String> {
 async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
     let music = state.music.snapshot();
     let chat_config = state.chat.config.read().await;
-    let link = *state.chat.eventsub.read().await;
+    let health = *state.chat.health.read().await;
     let authenticated = state.chat.token.read().await.is_some();
     let exe = std::env::current_exe()
         .map(|path| path.display().to_string())
@@ -332,7 +332,9 @@ async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value
         },
         "chat": {
             "channel": chat_config.channel,
-            "link": link,
+            "link": health.eventsub,
+            "helix": health.helix,
+            "status": health.chat(),
             "authenticated": authenticated,
             "unread": state.chat.store.unread(),
         },
